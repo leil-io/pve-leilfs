@@ -1,0 +1,113 @@
+--- /usr/share/pve-manager/js/pvemanagerlib.js
++++ /usr/share/pve-manager/js/pvemanagerlib.js
+@@ -2333,6 +2333,12 @@
+                 faIcon: 'building',
+                 backups: false,
+             },
++            leilfs: {
++                name: 'LeilFS',
++                ipanel: 'LeilFSInputPanel',
++                faIcon: 'building',
++                backups: true,
++            },
+             cephfs: {
+                 name: 'CephFS',
+                 ipanel: 'CephFSInputPanel',
+@@ -65380,6 +65386,98 @@
+         },
+     ],
+ });
++Ext.define('PVE.storage.LeilFSController', {
++    extend: 'Ext.app.ViewController',
++    alias: 'controller.pve-storage-leilfs'
++});
++Ext.define('PVE.storage.LeilFSInputPanel', {
++    extend: 'PVE.panel.StorageBase',
++    controller: 'pve-storage-leilfs',
++
++    onlineHelp: 'storage_leilfs',
++
++    initComponent: function() {
++        let me = this;
++
++        me.column1 = [
++            {
++                xtype: me.isCreate ? 'textfield' : 'displayfield',
++                name: 'path',
++                value: '/mnt/pve/leilfs',
++                fieldLabel: gettext('Mount Point'),
++                allowBlank: false,
++            },
++            {
++                xtype: 'textfield',
++                name: 'lfsmaster',
++                value: 'lfsmaster',
++                fieldLabel: gettext('LeilFS Master'),
++                allowBlank: true,
++                emptyText: 'lfsmaster',
++                submitEmpty: false,
++            },
++            {
++                xtype: 'numberfield',
++                name: 'lfsport',
++                value: '9421',
++                fieldLabel: gettext('Master Port'),
++                allowBlank: true,
++                emptyText: '9421',
++                submitEmpty: false,
++                minValue: 1,
++                maxValue: 65535,
++            },
++            {
++                xtype: 'pveContentTypeSelector',
++                name: 'content',
++                value: ['images', 'iso', 'vztmpl', 'backup', 'snippets', 'rootdir'],
++                multiSelect: true,
++                fieldLabel: gettext('Content'),
++                allowBlank: false,
++            },
++        ];
++
++        me.column2 = [
++            {
++                xtype: 'proxmoxcheckbox',
++                name: 'shared',
++                checked: true,
++                uncheckedValue: 0,
++                fieldLabel: gettext('Shared'),
++            },
++        ];
++
++        me.columnB = [
++            {
++                xtype: 'textfield',
++                name: 'lfssubfolder',
++                fieldLabel: gettext('Subfolder'),
++                allowBlank: true,
++                submitEmpty: false,
++                emptyText: '/',
++                autoEl: {
++                    tag: 'div',
++                    'data-qtip': gettext('The subfolder to mount. Leave empty to mount the root directory.'),
++                },
++            },
++            {
++                xtype: 'textfield',
++                value: 'cacheexpirationtime=12000',
++                name: 'lfsoptions',
++                fieldLabel: gettext('Options'),
++                allowBlank: true,
++                submitEmpty: false,
++                emptyText: 'lfsoptions',
++                autoEl: {
++                    tag: 'div',
++                    'data-qtip': gettext('List the options separated by commas.'),
++                },
++            },
++        ];
++
++        me.callParent();
++    },
++});
+ Ext.define('PVE.storage.BTRFSInputPanel', {
+     extend: 'PVE.panel.StorageBase',

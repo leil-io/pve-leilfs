@@ -1,0 +1,12 @@
+Source: libpve-storage-custom-leilfs-perl
+Section: perl
+Priority: optional
+Maintainer: Sergei Saltanov <ss@leil.io>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.5.0
+
+Package: libpve-storage-custom-leilfs-perl
+Architecture: all
+Depends: ${perl:Depends}, ${misc:Depends}, pve-manager, patch
+Description: LeilFS storage plugin for Proxmox VE
+  This package provides the LeilFS storage plugin and patches the GUI.

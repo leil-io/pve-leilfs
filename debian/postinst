@@ -1,0 +1,45 @@
+#!/bin/sh
+set -e
+PACKAGE_NAME="libpve-storage-custom-leilfs-perl"
+TARGET_FILE="/usr/share/pve-manager/js/pvemanagerlib.js"
+PATCH_FILE="/usr/share/$PACKAGE_NAME/pve-leilfs.patch"
+
+case "$1" in
+    configure)
+        if [ -f "$TARGET_FILE" ] && ! grep -q "leilfs:" "$TARGET_FILE"; then
+            echo "Applying LeilFS patch to $TARGET_FILE"
+            
+            # Create a backup with dpkg extension (standard Debian approach)
+            cp -a "$TARGET_FILE" "$TARGET_FILE.dpkg-backup"
+            
+            # Apply the patch using patch from Debian core utilities
+            if [ -f "$PATCH_FILE" ]; then
+                if patch -p1 "$TARGET_FILE" < "$PATCH_FILE"; then
+                    echo "LeilFS patch applied successfully"
+                    
+                    # Register the file modification with dpkg
+                    if type dpkg-trigger >/dev/null 2>&1; then
+                        dpkg-trigger --no-await update-pvemanager
+                    fi
+                    
+                    # Restart the pveproxy, pvedaemon service
+                    if systemctl is-active pveproxy >/dev/null 2>&1; then
+                        systemctl restart pveproxy pvedaemon
+                    fi
+                else
+                    echo "Error: Failed to apply patch, restoring from backup"
+                    cp "$TARGET_FILE.dpkg-backup" "$TARGET_FILE"
+                fi
+            else
+                echo "Error: Patch file $PATCH_FILE not found!"
+                exit 1
+            fi
+        elif [ -f "$TARGET_FILE" ]; then
+            echo "LeilFS support already present in $TARGET_FILE, skipping patch"
+        else
+            echo "Warning: Target file $TARGET_FILE not found, cannot apply patch"
+        fi
+        ;;
+esac
+
+exit 0 
