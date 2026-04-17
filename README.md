@@ -9,6 +9,7 @@ This plugin enables native support for LeilFS as a storage backend in Proxmox VE
 **This project is under active development but should still be considered beta. ⚠ Keep backups of your data.**
 
 ## 📷 Preview
+<img width="611" height="356" alt="Screenshot 2026-04-17 at 15 48 04" src="https://github.com/user-attachments/assets/8dab0dc6-417e-44eb-b0a1-7e499ff2be95" />
 
 ## ✨ Features
 
