@@ -111,7 +111,7 @@ sub activate_storage {
     $subdir = "/$subdir" if $subdir !~ m|^/|;
     $subdir =~ s|^//+|/|;
 
-    my $cmd = ['/usr/local/bin/sfsmount', '-H', $master, '-P', $port, '-S', $subdir];
+    my $cmd = ['/usr/local/bin/leil-mount', '-H', $master, '-P', $port, '-S', $subdir];
 
     if (my $options = $scfg->{lfsoptions}) {
     foreach my $opt (split(/[ ,]+/, $options)) {
