@@ -24,7 +24,7 @@ This plugin enables native support for LeilFS as a storage backend in Proxmox VE
 ### Prerequisites
 
 - **Proxmox VE 9.0 or newer**
-- **LeilFS/SaunaFS client (sfsmount) installed on all Proxmox nodes**
+- **LeilFS/SaunaFS client (`leil-mount`, or `sfsmount` before 5.10.0) installed on all Proxmox nodes**, in `/usr/bin` or `/usr/local/bin`
 
 ### Option 1: Easy Install
 
@@ -50,7 +50,7 @@ This plugin enables native support for LeilFS as a storage backend in Proxmox VE
 4. Install it:
 
    ```bash
-   dpkg -i ../libpve-storage-custom-leilfs-perl_0.1.1_all.deb
+   dpkg -i ../libpve-storage-custom-leilfs-perl_0.1.2_all.deb
    ```
 
 ## 🖥️ Mounting LeilFS Storage
@@ -72,9 +72,13 @@ pvesm add leilfs <storage-name> --lfsmaster <IP/Hostname> --path <local-mount-pa
 - `--lfsmaster <hostname>` — specify the LeilFS metadata server.
 - `--lfsport <port>` — custom master port (default is 9421).
 - `--lfssubfolder <folder>` — mount a specific subfolder rather than the root.
-- `--lfsoptions <options>` — additional mount options for sfsmount.
+- `--lfsoptions <options>` — additional mount options for the LeilFS client.
 
 ## Changelog
+
+### v0.1.2
+
+- Find the LeilFS client in `/usr/bin` or `/usr/local/bin`, as `leil-mount` or `sfsmount`
 
 ### v0.1.1 – Initial Release
 

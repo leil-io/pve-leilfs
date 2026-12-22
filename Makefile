@@ -1,4 +1,4 @@
-VERSION=0.1.1
+VERSION=0.1.2
 PACKAGE=libpve-storage-custom-leilfs-perl
 PREFIX=/usr
 PERLDIR=$(PREFIX)/share/perl5
