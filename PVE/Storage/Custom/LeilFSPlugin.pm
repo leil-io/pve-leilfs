@@ -26,6 +26,22 @@ sub log_debug {
     }
 }
 
+# Packages install the client in /usr/bin, source builds in /usr/local/bin.
+# Clients older than 5.10.0 only provide the sfsmount name.
+my @MOUNT_BINARIES = qw(
+    /usr/bin/leil-mount
+    /usr/local/bin/leil-mount
+    /usr/bin/sfsmount
+    /usr/local/bin/sfsmount
+);
+
+sub find_mount_binary {
+    for my $bin (@MOUNT_BINARIES) {
+        return $bin if -f $bin && -x _;
+    }
+    die "LeilFS client not found, looked for: " . join(', ', @MOUNT_BINARIES) . "\n";
+}
+
 sub leilfs_is_mounted {
     my ($master, $port, $mountpoint, $mountdata, $subdir) = @_;
     
@@ -111,7 +127,7 @@ sub activate_storage {
     $subdir = "/$subdir" if $subdir !~ m|^/|;
     $subdir =~ s|^//+|/|;
 
-    my $cmd = ['/usr/local/bin/leil-mount', '-H', $master, '-P', $port, '-S', $subdir];
+    my $cmd = [find_mount_binary(), '-H', $master, '-P', $port, '-S', $subdir];
 
     if (my $options = $scfg->{lfsoptions}) {
     foreach my $opt (split(/[ ,]+/, $options)) {

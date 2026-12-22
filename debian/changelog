@@ -1,3 +1,10 @@
+libpve-storage-custom-leilfs-perl (0.1.2) unstable; urgency=medium
+
+  * Find the LeilFS client in /usr/bin or /usr/local/bin, as leil-mount or
+    sfsmount, instead of only /usr/local/bin/leil-mount.
+
+ -- Rolando Sánchez Ramos <rolysr@leil.io>  Tue, 22 Dec 2026 15:37:24 +0100
+
 libpve-storage-custom-leilfs-perl (0.1.1) unstable; urgency=low
 
   * Initial release.
