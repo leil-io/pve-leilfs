@@ -293,7 +293,8 @@ steps of [TESTING.md](TESTING.md).
 | `www/leilfs-storage.js` | The form of the web interface. |
 | `scripts/` | The helpers that the package installs: `webui-hook`, `cleanup-mounts`. |
 | `debian/` | The Debian packaging, with the systemd units and the trigger for `pve-manager`. |
-| `t/` | The tests that `make check` runs. |
+| `docs/` | The user guide, which the package installs with this file. |
+| `t/` | The tests that `make check` runs, the browser test of the form (`t/browser/`) and two scripts for a real node (`t/cluster/`). |
 | `TESTING.md` | The tests for a real cluster, with the state of each. |
 | `LICENSE` | The GNU Affero General Public License, version 3. |
 
