@@ -1,0 +1,158 @@
+#!/usr/bin/perl
+
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+
+use strict;
+use warnings;
+
+use PVE::Cluster;
+use PVE::INotify;
+use PVE::JSONSchema;
+use PVE::Storage; # loads the storage plugins, including the one for LeilFS
+
+my $plugin = 'PVE::Storage::Custom::LeilFSPlugin';
+
+sub usage {
+    my ($to) = @_;
+    print {$to} "usage: pve-leilfs status [<storage> ...]\n";
+    print {$to} "       pve-leilfs help\n";
+}
+
+my $command = shift(@ARGV) // '';
+if ($command eq 'help' || $command eq '--help' || $command eq '-h') {
+    usage(\*STDOUT);
+    exit(0);
+}
+if ($command ne 'status') {
+    usage(\*STDERR);
+    exit(2);
+}
+
+for my $storeid (@ARGV) {
+    next if defined(PVE::JSONSchema::parse_storage_id($storeid, 1));
+    print STDERR "'" . ($storeid =~ s/[^\x21-\x7e]/?/gr) . "' is not the ID of a storage\n";
+    exit(2);
+}
+
+if (!$plugin->can('diagnose')) {
+    print STDERR "the LeilFS storage plugin is not loaded\n";
+    exit(2);
+}
+if (PVE::Storage::Plugin->lookup($plugin->type()) ne $plugin) {
+    print STDERR "the storage type '" . $plugin->type() . "' is handled by another plugin\n";
+    exit(2);
+}
+
+my $ids = PVE::Storage::config()->{ids};
+
+my @storeids = @ARGV;
+@storeids = sort grep { $ids->{$_}->{type} eq $plugin->type() } keys %$ids if !@storeids;
+
+if (!@storeids) {
+    print "no storage of type '" . $plugin->type() . "' is configured\n";
+    exit(0);
+}
+
+my $node = PVE::INotify::nodename();
+my $failed = 0;
+
+for my $storeid (@storeids) {
+    my $scfg = $ids->{$storeid};
+    if (!$scfg) {
+        print "$storeid:\n  FAIL  there is no storage with this ID\n";
+        $failed = 1;
+        next;
+    }
+    if ($scfg->{type} ne $plugin->type()) {
+        print "$storeid:\n  FAIL  this is a storage of type '$scfg->{type}', not '" . $plugin->type() . "'\n";
+        $failed = 1;
+        next;
+    }
+
+    print "$storeid on node $node:\n";
+    for my $line ($plugin->diagnose($storeid, $scfg)->@*) {
+        my ($level, $text) = @$line;
+        printf("  %-4s  %s\n", uc($level), $text);
+        $failed = 1 if $level eq 'fail';
+    }
+}
+
+exit($failed);
+
+__END__
+
+=encoding utf8
+
+=head1 NAME
+
+pve-leilfs - look at the LeilFS storages of a Proxmox VE node
+
+=head1 SYNOPSIS
+
+B<pve-leilfs status> [I<storage> ...]
+
+B<pve-leilfs help>
+
+=head1 DESCRIPTION
+
+B<pve-leilfs status> reports the state of storages of type C<leilfs> on the
+node it is run on: of the ones named, or of all of them. It reads only. It
+does not mount, unmount, or change a setting or a file.
+
+For each storage it prints one line per finding, with C<OK>, C<INFO>, C<WARN>
+or C<FAIL> in front:
+
+=over
+
+=item *
+
+whether the settings of the storage are valid
+
+=item *
+
+where the mount program (B<leil-mount>) is and, if a setting needs it, where
+the B<leil> tool is
+
+=item *
+
+whether a password is set (never the password)
+
+=item *
+
+whether the master answers on its port
+
+=item *
+
+whether the storage is mounted, whether the mount answers, and whether its
+process runs in a systemd unit of its own
+
+=item *
+
+whether it is mounted with the settings the storage has now, or with earlier
+ones that it keeps while it is in use
+
+=item *
+
+whether goal and trash time are set, and the quota, for storages with these
+settings
+
+=back
+
+The findings are about this node. Run the command on every node to see a
+cluster.
+
+=head1 EXIT STATUS
+
+0 if no finding is a C<FAIL>, 1 if one is, 2 if the command was not called
+correctly or the plugin is not loaded.
+
+=head1 SEE ALSO
+
+L<pvesm(1)>, F</usr/share/doc/libpve-storage-custom-leilfs-perl/README.md>
+
+=head1 COPYRIGHT
+
+Copyright (C) 2026 Leil Storage OE<Uuml>. License: AGPL-3.0-or-later.
+
+=cut
