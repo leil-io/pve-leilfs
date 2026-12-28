@@ -602,7 +602,7 @@ for my $folder (sort keys %folders) {
             "$bin/umount", '--quiet', '--collect', '--scope',
             '--unit=pve-leilfs-mnt-pve-leil\x2dfs.scope',
             "--description=LeilFS mount of Proxmox VE storage 'one' on /mnt/pve/leil-fs",
-            '--property=After=network-online.target',
+            '--property=After=network-online.target remote-fs-pre.target',
             '--property=Before=pve-guests.service pve-ha-lrm.service',
             '--',
         ],
@@ -850,7 +850,7 @@ EOF
         [
             "--quiet --collect --scope --unit=$unit"
                 . " --description=LeilFS mount of Proxmox VE storage 'five' on $path"
-                . " --property=After=network-online.target"
+                . " --property=After=network-online.target remote-fs-pre.target"
                 . " --property=Before=pve-guests.service pve-ha-lrm.service"
                 . " -- $tmp/usr-bin/leil-mount $mount_line",
         ],

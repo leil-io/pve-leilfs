@@ -11,14 +11,10 @@ For every setting and message in detail, see `README.md`. For what has been
 tested and what has not, see `TESTING.md`. Both come with the package, in
 `/usr/share/doc/libpve-storage-custom-leilfs-perl/`.
 
-**Read this first.** This version has passed its automated tests, and has not
-yet been run on a real cluster by Leil Storage. Where this guide says what
-happens, it says what the software is built to do. The parts that are new in
-0.3 (password, goals, quota, snapshots of raw images, recovery) rest on
-assumptions about LeilFS that are listed in the README. They were checked with
-LeilFS 5.13.0 on one test machine, not yet on a cluster. Snapshots of raw
-images in particular: try them on guests you can afford to lose before you
-rely on them.
+**Read this first.** This version has been tested on Proxmox VE 9.3.1 with
+LeilFS 5.13.0 in containers on one machine, see `TESTING.md` for the results. It has not yet been run on a cluster of real
+servers by Leil Storage. Snapshots of raw images in particular: try them on
+guests you can afford to lose before you rely on them.
 
 Contents:
 
@@ -222,6 +218,45 @@ should be treated differently:
 | `leil-backup` | `/pve/backup` | Backup | Its own retention, and LeilFS properties for backups |
 | `leil-iso` | `/pve/iso` | ISO image, Container template | Could be shared by several clusters, read-mostly |
 
+<a id="servers-on-nodes"></a>
+**LeilFS servers on a Proxmox VE node.** The master and the chunkservers can
+run on the same machines as Proxmox VE. Then systemd has to be told that the
+storage needs them. Otherwise it stops them first when the node shuts down,
+while guests still run: guests lose writes, disks of the chunkserver cannot be
+unmounted ("target is busy"), and the shutdown can take minutes.
+
+Do this once on every node that runs LeilFS servers:
+
+1. Find the names of the services:
+
+       systemctl list-units --type=service '*master*' '*chunkserver*'
+
+2. Run `systemctl edit <service>` for each of them and enter these lines. For
+   a chunkserver, name all its data disks and metadata disks in the last line.
+   Leave the last line out for the master, unless its data is on a disk of its
+   own.
+
+       [Unit]
+       Wants=remote-fs-pre.target
+       Before=remote-fs-pre.target
+       RequiresMountsFor=/mnt/hdd1 /mnt/hdd2
+
+   If the servers run in containers, do the same for the service that runs the
+   containers, for example `docker.service`.
+
+3. Reboot the node once, when its guests can be stopped. Check that no disk was
+   busy:
+
+       journalctl -b -1 | grep -iE 'busy|failed unmounting'
+
+The last line has a second use. It makes the chunkserver wait for its disks
+when the node starts. Without it, and with disks that have the option `nofail`
+in `/etc/fstab`, the chunkserver can start first, find empty folders, and
+report the data of those disks as missing.
+
+A node that stops takes its LeilFS servers with it. With several nodes, use a
+goal that allows the loss of one.
+
 **Goal, trash time and quota.** LeilFS decides per folder how files are
 protected, how long deleted files are kept, and how much may be stored. New
 files take goal and trash time over from the folder they are created in.
@@ -280,8 +315,9 @@ plugin found.
 separated by commas, for example `sfswritecachesize=512,sfsioretries=60`. See
 `man leil-mount` for the list. Start without any and add options for a reason.
 Do not raise `sfsdirentrycacheto` for a storage with guest disks: another node
-would then see the result of a rollback later. A few options are refused, because the plugin sets them itself or cannot work
-with them; the README lists them.
+would then see the result of a rollback later. A few options are refused,
+because the plugin sets them itself or cannot work with them; the README lists
+them.
 
 **Password.** If the export on the master has a password, enter it in the
 field Password of the form, or run `pvesm set leil1 --password`, which asks
@@ -289,7 +325,9 @@ for it. It is kept in `/etc/pve/priv/storage/leil1.pw`, which only root can
 read, and is not in the storage configuration or in the process list. It can
 have up to 256 characters, without spaces and without `,` `#` `"` `'` `\`.
 Do not put the password into the mount options (`sfspassword=...`): there,
-every user of a node can read it.
+every user of a node can read it. A password protects a folder only if no
+other line of the exports opens it: `* / rw,alldirs` lets every client into
+every folder without one.
 
 ## 7. Everyday tasks
 
@@ -357,7 +395,9 @@ the cluster. It mounts the LeilFS storages by itself.
 
 Migrate its guests away and reboot or shut down as usual. On shutdown, the
 guests are stopped before LeilFS is unmounted. After the reboot the storage is
-mounted again without any action.
+mounted again without any action. If the node also runs servers of LeilFS, it
+needs a setting once, see
+[LeilFS servers on a Proxmox VE node](#servers-on-nodes).
 
 ### Update Proxmox VE
 
@@ -413,6 +453,7 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |
 | Log says `the LeilFS tool 'leil' is not installed on node ...` | A setting of the storage needs the `leil` tool of the LeilFS client. | Install a current LeilFS client on that node. |
 | Log says `the process of an earlier mount is still running` | The storage was unmounted, but its process did not exit. | If no guest uses the old mount anymore: `systemctl stop '<the unit named in the message>'`. |
+| On shutdown, the console says `target is busy` or `Failed unmounting` for a disk of a chunkserver, or the shutdown hangs | Servers of LeilFS run on this node and are stopped before the guests. | See [LeilFS servers on a Proxmox VE node](#servers-on-nodes). |
 | A live migration wants to copy the disk | The storage is not marked as shared. | Edit the storage and tick **Shared**. |
 | After removing a storage, a node still has it mounted | A guest on that node still uses it. | Stop or move the guest. The node unmounts within about two minutes. |
 | The Add dialog does not offer LeilFS | The browser has an old copy of the web interface, or the line that loads the form is missing. | Reload the browser. If that does not help: `/usr/share/pve-leilfs/webui-hook add`. |

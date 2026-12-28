@@ -661,6 +661,11 @@ sub uses_systemd {
 # guests. So the process gets a scope unit of its own, as Proxmox VE does for
 # the FUSE process of its ESXi storage. On shutdown, systemd stops the scope
 # after the guests and before the network.
+#
+# remote-fs-pre.target is there for services that remote file systems need. If
+# the servers of LeilFS run on the node itself and are ordered before that
+# target (see the user guide), they are stopped after the scope, and not under
+# running guests. Without such a service the target has no effect.
 sub scope_command {
     my ($storeid, $path) = @_;
 
@@ -673,7 +678,7 @@ sub scope_command {
         '--scope',
         '--unit=' . scope_unit_name($path),
         "--description=LeilFS mount of Proxmox VE storage '$storeid' on $path",
-        '--property=After=network-online.target',
+        '--property=After=network-online.target remote-fs-pre.target',
         '--property=Before=pve-guests.service pve-ha-lrm.service',
         '--',
     );
