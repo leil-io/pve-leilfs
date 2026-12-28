@@ -37,11 +37,13 @@ use constant {
     DEFAULT_PORT => 9421,
 
     LOCK_TIMEOUT => 30, # seconds to wait for another mount attempt on the same path
-    MOUNT_TIMEOUT => 20, # seconds leil-mount may run
     UMOUNT_TIMEOUT => 10,
 };
 
 # The package variables below are only changed by the test suite.
+
+# Seconds that leil-mount may run.
+our $MOUNT_TIMEOUT = 20;
 
 # Seconds to wait for the mount to show up in /proc/mounts after leil-mount exited.
 our $MOUNT_WAIT = 10;
@@ -92,9 +94,12 @@ my @PROTECTED_DIRS = qw(
 # option names, so the names are compared in lower case. These options change
 # the address or the type of the mount (which this plugin sets, and by which
 # it finds the mount again), allow mounting over a directory that is not
-# empty, or keep leil-mount from going to the background.
+# empty, keep leil-mount from going to the background, make it ask for a
+# password on a terminal that it does not have, or let it return before it
+# has reached the master.
 my %REFUSED_OPTIONS = map { $_ => 1 } qw(
-    debug nonempty sfsdebug sfsmeta sfsmaster sfsport sfssubfolder fsname subtype
+    askpassword debug nonempty sfsdebug sfsdelayedinit sfsmeta sfsmaster sfsport sfssubfolder
+    fsname subtype
 );
 
 # Regular expressions for the settings, without anchors. The same expressions
@@ -131,11 +136,40 @@ my sub printable {
     return $value =~ s/[^\x20-\x7e]/?/gr;
 }
 
-# The same for the mount options, which can hold the password of the master.
+# Puts '***' in place of the password of the master wherever $text has it as
+# the value of a mount option.
+my sub mask_passwords {
+    my ($text) = @_;
+
+    return $text =~ s/\b(sfspassword|sfsmd5pass)([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
+}
+
+# The same as printable() for the mount options, which can hold the password.
 my sub printable_options {
     my ($value) = @_;
 
-    return printable($value =~ s/\b(sfspassword|sfsmd5pass)([ \t]*=[ \t]*)[^,\s]*/$1$2***/gir);
+    return printable(mask_passwords($value));
+}
+
+# Takes the command of leil-mount out of an error of Proxmox VE.
+#
+# The command can have the password of the master among its options, so it
+# must not end up in a task log or in the journal. 'errmsg' of run_command()
+# keeps it out of the error of a command that failed. A command that did not
+# finish in time, or could not be started, is named in full all the same, in
+# more than one form.
+my sub error_without_command {
+    my ($err, $cmd) = @_;
+
+    return "leil-mount did not finish within ${MOUNT_TIMEOUT}s" if $err =~ m/got timeout/;
+
+    for my $form (PVE::Tools::cmd2string($cmd), join(' ', @$cmd)) {
+        $err =~ s/\Q$form\E/leil-mount/g;
+    }
+    $err =~ s/^command '?leil-mount'? failed: /leil-mount failed: /;
+    $err =~ s/ at \S+ line \d+\.?$//;
+
+    return mask_passwords($err);
 }
 
 sub assert_valid_path {
@@ -515,11 +549,9 @@ my sub leilfs_mount {
             my @output;
             my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };
             eval {
-                # with 'errmsg', the error does not repeat the command, which
-                # can have the password of the master among its options
                 PVE::Tools::run_command(
                     $cmd,
-                    timeout => MOUNT_TIMEOUT,
+                    timeout => $MOUNT_TIMEOUT,
                     errmsg => 'leil-mount failed',
                     outfunc => $collect,
                     errfunc => $collect,
@@ -527,13 +559,16 @@ my sub leilfs_mount {
             };
             my $err = $@;
 
+            chomp $err;
+            $err = error_without_command($err, $cmd) if $err;
+
             # Only the mount table tells whether the file system is there: a
             # program that goes on in the background can exit before it is.
             return if wait_for_mount($path, $err ? 0 : $MOUNT_WAIT);
 
-            chomp $err;
             $err ||= "leil-mount exited without an error, but nothing is mounted on '$path'";
-            my @last = @output > 3 ? @output[-3 .. -1] : @output;
+            # the last lines that leil-mount printed, should it repeat its options
+            my @last = map { mask_passwords($_) } (@output > 3 ? @output[-3 .. -1] : @output);
             $err .= ' - ' . join(' / ', @last) if @last;
             die "unable to mount storage '$storeid' on '$path': $err\n";
         },

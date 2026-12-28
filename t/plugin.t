@@ -337,6 +337,7 @@ my %values = (
             ('a,' x 600) . 'a',
             # refused options, whatever their case and wherever they are
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
+            'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
             'sfsmeta ro', 'a=1 subtype=b',
@@ -400,7 +401,7 @@ for my $key (sort keys %values) {
 
 # The refused option is named, in the case it was written in
 ok(!eval { $class->can('assert_valid_options')->('ro, NonEmpty'); 1 }, 'a refused option');
-like($@, qr/^lfsoptions 'ro, NonEmpty' is not valid: the mount option 'NonEmpty' is not allowed \(not allowed are debug, fsname, nonempty, sfsdebug, sfsmaster, sfsmeta, sfsport, sfssubfolder, subtype, in upper or lower case\)$/,
+like($@, qr/^lfsoptions 'ro, NonEmpty' is not valid: the mount option 'NonEmpty' is not allowed \(not allowed are askpassword, debug, fsname, nonempty, sfsdebug, sfsdelayedinit, sfsmaster, sfsmeta, sfsport, sfssubfolder, subtype, in upper or lower case\)$/,
     'is named in the error, with the list of refused options');
 
 # Every form of the options gives the same clean list
@@ -655,6 +656,42 @@ like($@, qr/^lfsoptions 'sfspassword=\*\*\*,nonempty' is not valid: the mount op
     '... and the message hides the password');
 ok(!eval { PVE::Storage::Custom::LeilFSPlugin::parse_options('sfsmd5pass = 0123abcd, ro;'); 1 }, 'so does the message for an option that is not valid');
 unlike($@, qr/0123abcd/, '... for sfsmd5pass');
+
+# leil-mount does not finish in time: Proxmox VE names the whole command in
+# its error for that, the plugin does not
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexec sleep 30\n", 0755);
+{
+    no warnings 'once';
+    local $PVE::Storage::Custom::LeilFSPlugin::MOUNT_TIMEOUT = 1;
+    my $started = time();
+    ok(
+        !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
+        'activation fails if leil-mount does not finish in time',
+    );
+    is($@, "unable to mount storage 'three' on '$tmp/mnt/three': leil-mount did not finish within 1s\n",
+        'the error says so');
+    unlike($@, qr/Secret|sfspassword|command|leil-mount -H|usr-bin/, '... without the command and its password');
+    ok(time() - $started < 10, '... after the time limit, not after leil-mount is done');
+}
+is($PVE::Storage::Custom::LeilFSPlugin::MOUNT_TIMEOUT, 20, 'leil-mount gets 20 seconds');
+
+# leil-mount cannot be started at all
+write_file("$tmp/usr-bin/leil-mount", "#!$tmp/no-such-interpreter\n", 0755);
+ok(
+    !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
+    'activation fails if leil-mount cannot be run',
+);
+like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: /, 'the error says so');
+unlike($@, qr/Secret|sfspassword|command '/, '... without the command and its password');
+
+# leil-mount repeats its options in what it prints
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho \"bad option: \$*\" >&2\necho 'usage: leil-mount ...' >&2\nexit 1\n", 0755);
+ok(
+    !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
+    'activation fails if leil-mount complains about its options',
+);
+like($@, qr/ - bad option: .* -o sfspassword=\*\*\* -o ro /, 'the error has what leil-mount printed');
+unlike($@, qr/Secret/, '... with the password masked');
 
 write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexit 0\n", 0755);
 {

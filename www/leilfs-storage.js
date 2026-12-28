@@ -34,9 +34,11 @@
 
     // leil-mount ignores the case of option names
     const REFUSED_OPTIONS = [
+        'askpassword',
         'debug',
         'nonempty',
         'sfsdebug',
+        'sfsdelayedinit',
         'sfsmeta',
         'sfsmaster',
         'sfsport',
