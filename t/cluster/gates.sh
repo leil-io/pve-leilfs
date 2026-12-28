@@ -9,8 +9,9 @@
 #
 #   t/cluster/gates.sh <master> [<port> [<subfolder>]]
 #
-# Written without a LeilFS at hand: read it before you run it, and report
-# what it prints.
+# It exits with 0 if all checks passed, 1 if one failed, and 3 if none failed
+# but some could not be made. Read it before you run it, and report what it
+# prints.
 
 # functions called from the trap and through other functions
 # shellcheck disable=SC2317
@@ -22,8 +23,10 @@ port=${2:-9421}
 subfolder=${3:-/}
 
 failed=0
+unchecked=0
 pass() { printf 'PASS  %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; failed=1; }
+not_checked() { printf 'NOT CHECKED  %s\n' "$1"; unchecked=$(( unchecked + 1 )); }
 note() { printf '      %s\n' "$1"; }
 
 program=
@@ -56,6 +59,10 @@ unmount_and_time() {
     local pids start now
     pids=$(serving)
     umount "$mountpoint" || { fail "umount $mountpoint"; return; }
+    if [ -z "$pids" ]; then
+        not_checked "how long the process takes to exit after umount: it was not found"
+        return
+    fi
     start=$(date +%s%N)
     while [ -n "$(serving)" ]; do
         now=$(date +%s%N)
@@ -92,17 +99,26 @@ pids=$(serving)
 if [ -n "$pids" ]; then
     pass "a process keeps serving the mount (pid $(echo "$pids" | tr '\n' ' '))"
 else
-    note "no process found by the command line '$program ... $mountpoint': it may run under another name."
-    note "The checks of that process below cannot tell anything then: look at 'ps' yourself."
+    not_checked "that a process keeps serving the mount: none found by the command line '$program ... $mountpoint'"
+    note "It may run under another name: look at 'ps' yourself. The checks of that process are left out."
 fi
 holding=0
+readable=0
 for pid in $pids; do
     for fd in "/proc/$pid/fd"/*; do
-        if [ "$(readlink "$fd" 2>/dev/null)" = "$output" ]; then holding=1; fi
+        target=$(readlink "$fd" 2>/dev/null) || continue
+        readable=1
+        if [ "$target" = "$output" ]; then holding=1; fi
     done
 done
-if [ "$holding" -eq 0 ]; then pass "that process does not keep the output of its parent open"; else
+if [ "$holding" -eq 1 ]; then
     fail "that process keeps the output of its parent open: the plugin would wait 20 seconds on every mount"
+elif [ "$readable" -eq 1 ]; then
+    pass "that process does not keep the output of its parent open"
+elif [ -z "$pids" ]; then
+    not_checked "whether that process keeps the output of its parent open: it was not found"
+else
+    not_checked "whether that process keeps the output of its parent open: its open files cannot be read"
 fi
 if ls "$mountpoint" >/dev/null 2>&1; then pass "the folder can be listed"; else fail "ls $mountpoint"; fi
 
@@ -117,11 +133,12 @@ esac
 unmount_and_time
 
 echo "== G3: -o more than once, and option names in any case"
-if "$program" -H "$master" -P "$port" -S "$subfolder" -o ro -o nodev "$mountpoint" >"$output" 2>&1; then
+# noexec, because it is off unless it is asked for; nodev and nosuid are always on
+if "$program" -H "$master" -P "$port" -S "$subfolder" -o ro -o noexec "$mountpoint" >"$output" 2>&1; then
     options=$(findmnt -no OPTIONS "$mountpoint")
     note "options: $options"
     case ",$options," in *,ro,*) pass "'-o ro' is in effect" ;; *) fail "'-o ro' is not in effect" ;; esac
-    case ",$options," in *,nodev,*) pass "'-o nodev' is in effect, so both options were taken" ;; *) fail "'-o nodev' is not in effect" ;; esac
+    case ",$options," in *,noexec,*) pass "'-o noexec' is in effect, so both options were taken" ;; *) fail "'-o noexec' is not in effect" ;; esac
     unmount_and_time
 else
     sed 's/^/      | /' "$output"
@@ -139,5 +156,11 @@ else
 fi
 
 echo
-if [ "$failed" -eq 0 ]; then echo "All gates passed."; else echo "At least one gate FAILED."; fi
-exit "$failed"
+if [ "$failed" -ne 0 ]; then
+    echo "At least one gate FAILED. Checks that could not be made: $unchecked."
+    exit 1
+elif [ "$unchecked" -ne 0 ]; then
+    echo "No gate failed, but $unchecked checks could NOT be made: see 'NOT CHECKED' above."
+    exit 3
+fi
+echo "All gates passed."
