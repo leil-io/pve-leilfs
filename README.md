@@ -51,13 +51,12 @@ Reload the web interface in the browser.
 Install the package on every node. Nothing else is needed, and storages stay
 mounted. What changes for a storage that exists:
 
-- One more mount option is refused: `sfscfgfile`. A storage that has it stays
-  mounted, with a warning, and is not mounted again until the option is
-  removed, as for the other [refused mount options](#refused-mount-options).
-- A node now mounts a storage again by itself when its `lfsmaster`, `lfsport`,
-  `lfsoptions` or password change, as soon as nothing on the node uses it, and
-  a new master has to answer before it is accepted. See
-  [How it works](#how-it-works).
+- A node warns once when a storage is mounted with other settings than it
+  has now, and `pve-leilfs remount <ID>` mounts it again with the current
+  ones. Nothing is unmounted by itself for that, as in 0.2.0.
+- A password among the mount options (`sfspassword`, `sfsmd5pass`) is no
+  longer accepted when a storage is added or changed: use the new setting
+  `password`. A storage that has one keeps working, with a warning.
 - A mount whose process is gone is replaced by a new one.
 
 ### Upgrade from 0.1.x (0.1.1 or 0.1.2)
@@ -123,9 +122,9 @@ This writes a section like this one to `/etc/pve/storage.cfg`:
 To change `path` or `lfssubfolder`, remove the storage and add it again. The
 files on LeilFS are not touched by that.
 
-A new `lfsmaster`, `lfsport`, `lfsoptions` or password is used by a node as
-soon as nothing on that node uses the storage, see
-[A change of the settings](#how-it-works).
+A node uses a new `lfsmaster`, `lfsport`, `lfsoptions` or password the next
+time it mounts the storage: after `pve-leilfs remount <ID>` on that node, or
+after a reboot. See [A change of the settings](#how-it-works).
 
 In the web interface, the goal, the trash time and the two switches are shown
 with "Advanced" checked. The settings of the last row are set with `pvesm`.
@@ -173,11 +172,17 @@ names:
 | `sfsdelayedinit` | It lets `leil-mount` return before it has reached the master, so that a storage looks mounted while it cannot be used. |
 | `askpassword` | It makes `leil-mount` ask for a password on a terminal, which it does not have here. Use `password`. |
 
-`sfspassword` and `sfsmd5pass` are accepted in `lfsoptions`, as before, but
-the setting [`password`](#password) is the better place: `lfsoptions` is in
-`/etc/pve/storage.cfg` and on the command line of `leil-mount`, where every
-user of the node can read it. Messages of the plugin show `***` for their
-values. A storage cannot have both.
+The options of the table that start with `sfs` are also refused under any
+other prefix that ends in `fs`, should a client accept them under one.
+
+The password of the master does not belong into `lfsoptions` either: there
+it is in `/etc/pve/storage.cfg` and on the command line of `leil-mount`,
+where every user of a node can read it. `sfspassword`, `sfsmd5pass` and any
+other option whose name ends that way are refused when a storage is added or
+changed; use the setting [`password`](#password). A storage that has such an
+option from an earlier version is still mounted with it, and its node says
+once in the log where the password belongs. Messages of the plugin show `***`
+for the value. A storage cannot have both.
 
 ### Password
 
@@ -196,8 +201,8 @@ the name of the file with `-c`. The password is therefore not in the process
 list. The file is removed with the password and with the storage. If it has
 anything but that one line, the plugin does not use it and says so.
 
-In the form, an empty password field leaves the password as it is. Remove it
-with the command above.
+In the form, an empty password field leaves the password as it is, and the
+box "Remove the password" removes it.
 
 ### Goals and trash time
 
@@ -329,32 +334,37 @@ another path and never be found. If a file system of another type is mounted
 on the mount point, the plugin reports it and neither mounts over it nor
 unmounts it.
 
-**A change of the settings.** Each node remembers which master, port,
-subfolder, options and password it mounted a storage with. When they differ
-from the ones the storage has now, the node unmounts the storage and mounts it
-with the new ones, the next time it looks at the storage, which pvestatd does
-every few seconds. It uses a plain `umount` for that, which the kernel refuses
-while a file on the mount is open. So
+**A change of the settings.** A node keeps a mount, and the master, port,
+subfolder, options and password it was made with, until the storage is
+mounted again on that node. The plugin never takes a working mount away by
+itself. Each node remembers what it mounted a storage with, and when that
+differs from what the storage has now, it says so once in the log and in
+`pve-leilfs status`. To mount with the current settings without a reboot, run
+on the node:
 
-- a node on which no guest uses the storage follows the change within seconds,
-- a node on which guests use it keeps its mount and the earlier settings, and
-  says so once in the log. It follows when the storage is free: after the
-  guests were moved away or stopped, or after a reboot.
+    pve-leilfs remount <ID>
 
-`pve-leilfs status` shows which of the two a node is in. Because idle nodes
-follow at once, a new `lfsmaster` or `lfsport` is only accepted if that master
-answers from the node that handles the request.
+The command first checks the settings, the password file, that the master
+answers and that no other storage uses the mount point, and does nothing if a
+check fails. It unmounts with a plain `umount`, which the kernel refuses while
+a file on the mount is open: on a node where guests use the storage, it
+reports that and leaves the mount as it is. Migrate or stop those guests
+first. From the unmount to the mount it holds the lock that all mounting of
+the plugin goes through.
 
-Between the unmount and the mount, for a second or so, the mount point is an
-empty directory on the disk of the node, as it is before the first mount after
-a boot. A task that reads from the storage in that moment fails and can be
-repeated. A task that writes in that moment, for example one that creates a
-disk, would write to the disk of the node, and `leil-mount` does not mount
-over a directory that is not empty (the option `nonempty` is refused for that
-reason). If a storage does not come back after a change and
-`ls -A /mnt/pve/<ID>` shows files while `findmnt` shows no mount, move them
-away. Test 17 of [TESTING.md](TESTING.md) looks for this. To rule it out,
-change these settings while no task creates disks or backups on the storage.
+Two things to know before you run it:
+
+- If `leil-mount` does not accept the new settings, for example a wrong
+  password, the storage is not mounted on that node afterwards, and the
+  command says so. So try a change on one node that runs no guests before the
+  others. Once the settings are corrected, the node mounts by itself.
+- Between the unmount and the mount, for about a second, the mount point is
+  an empty directory on the disk of the node. A task that creates a disk, a
+  backup or an upload on the storage in that moment writes to that disk, and
+  `leil-mount` does not mount over a directory that is not empty. Run the
+  command while no such task runs on the node. If a storage does not come
+  back and `ls -A /mnt/pve/<ID>` shows files while `findmnt` shows no mount,
+  move them away.
 
 **A mount whose process is gone.** If the process of `leil-mount` dies, the
 kernel answers every access to the mount with "Transport endpoint is not
@@ -384,12 +394,14 @@ free. Removing a storage never deletes files on LeilFS.
 A storage that is only disabled, or restricted to other nodes, stays mounted
 until the next reboot, as with the network file systems of Proxmox VE.
 
-## The status command
+## The command pve-leilfs
 
     pve-leilfs status            # all LeilFS storages
     pve-leilfs status leil1
+    pve-leilfs remount leil1
 
-reports what a node knows about its LeilFS storages, and changes nothing:
+`status` reports what a node knows about its LeilFS storages, and changes
+nothing:
 
     leil1 on node node1:
       OK    the settings are valid
@@ -402,8 +414,12 @@ reports what a node knows about its LeilFS storages, and changes nothing:
       OK    it is mounted with the current settings
 
 Lines start with `OK`, `INFO`, `WARN` or `FAIL`. The exit status is 1 if a
-line is a `FAIL`. Run it on every node to see a cluster. `man pve-leilfs` has
-the list of what it looks at.
+line is a `FAIL`, which includes a storage that the node should have mounted
+and has not. Run it on every node to see a cluster.
+
+`remount` mounts a storage again on the node it is run on, see
+[A change of the settings](#how-it-works). `man pve-leilfs` has the details
+of both.
 
 ## Web interface
 
@@ -451,10 +467,13 @@ time it writes the file.
 | `unable to mount storage '...' on '...': leil-mount did not finish within 20s` | `leil-mount` neither mounted nor gave up. Usually the master does not answer, or `leil-mount` stays in the foreground. |
 | `unable to mount storage '...': the password file '...' has unexpected contents` | The file with the password was changed by hand. Set the password again: `pvesm set <ID> --password`. |
 | `the storage has a password, and '...' among its mount options` | Remove `sfspassword` or `sfsmd5pass` from `lfsoptions`, or remove the password. |
-| `the LeilFS master '...' does not answer on port ... - not changing the storage` | A new master or port is only accepted if it answers, because idle nodes mount with it at once. |
+| `lfsoptions: the mount option '...' is not accepted for a storage that is added or changed` | The password of the master is among the mount options. Set it with `pvesm set <ID> --password` and remove the option. |
+| `the password of the master is among its mount options, where every user of a node can read it` | A warning for a storage from an earlier version. It works; move the password as above. |
 | `the LeilFS tool 'leil' is not installed on node '...'` | A setting of the storage needs the `leil` tool of the LeilFS client, the message says which. |
-| `its settings changed, mounting it again on node '...'` | Not an error: the node follows a change of master, port, options or password. |
-| `its settings changed, but the mount on node '...' is in use and keeps the earlier ones` | Guests on this node use the storage. Move or stop them, or reboot the node, for the new settings to take effect. |
+| `its settings changed since it was mounted on node '...'` | Master, port, password or mount options were changed. The mount keeps the earlier ones. `pve-leilfs remount <ID>` on that node, when no guest on it uses the storage, or a reboot. |
+| `storage '...' is in use on node '...' and stays mounted as it is` | `pve-leilfs remount` on a node whose guests use the storage. Migrate or stop them first. |
+| `not touching the mount of storage '...': ...` | `pve-leilfs remount` found something wrong before it unmounted, the reason follows. |
+| `Storage '...' is NOT mounted on node '...' now` | `pve-leilfs remount` unmounted, and `leil-mount` did not accept the current settings; its message is in the line before. Correct the settings: the node mounts by itself. |
 | `the process of the mount on '...' was gone ("Transport endpoint is not connected"), mounting the storage again` | The process of `leil-mount` died and the plugin replaced the mount. Stop and start the guests of this node that had disks on it, and find out why it died: `journalctl -b | grep -i leil`. |
 | `goal or trash time not set, new files get the ones of LeilFS - ...` | `leil setgoal` or `leil settrashtime` failed, the reason follows. Usual causes: the goal does not exist on the master, or the export does not allow it. |
 | `reporting the size of the whole file system instead of the quota - ...` | `leil repquota` failed or printed something the plugin does not understand, see [assumptions](#what-the-plugin-assumes-about-leilfs). |
@@ -528,8 +547,9 @@ to G10 of [TESTING.md](TESTING.md) check them:
   it holds the password and nothing else.
 - Names of snapshots and goals, and the trash time, are checked like the other
   values, and every path handed to the `leil` tool is absolute.
-- `umount -l` is only used on a mount without a process, see
-  [How it works](#how-it-works).
+- The plugin never unmounts a working mount by itself, except when its
+  storage is removed. `umount -l` is only used on a mount without a process,
+  see [How it works](#how-it-works).
 
 ## Files
 
@@ -539,7 +559,7 @@ to G10 of [TESTING.md](TESTING.md) check them:
 | `/usr/share/pve-manager/js/leilfs-storage.js` | The form of the web interface. |
 | `/usr/share/pve-leilfs/webui-hook` | Adds and removes the line in `index.html.tpl`. |
 | `/usr/share/pve-leilfs/cleanup-mounts` | Unmounts storages that were removed, run by the timer. |
-| `/usr/sbin/pve-leilfs` | The status command. |
+| `/usr/sbin/pve-leilfs` | The command for status and remount. |
 | `/etc/pve/priv/storage/<ID>.pw` | The password of a storage, if it has one. |
 | `/run/pve-leilfs/<ID>` | What this node mounted the storage with, until the next reboot. |
 | `pve-leilfs-cleanup.timer`, `pve-leilfs-cleanup.service` | systemd units for the above. |

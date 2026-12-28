@@ -265,26 +265,28 @@ at once.
 
 ### Change the master, the port, the password or the mount options
 
-Edit the storage as above, or `pvesm set leil1 --lfsmaster <new address>`. A
-new master or port is only accepted if it answers.
+Edit the storage as above, or `pvesm set leil1 --lfsmaster <new address>`.
 
-What happens then depends on the node:
+Nothing happens to the nodes at first: each keeps its mount, with the
+settings it was made with, and says so once in its log. `pve-leilfs status
+leil1` shows "mounted with earlier settings". You bring the nodes over one by
+one:
 
-- **A node on which no guest uses the storage** unmounts it and mounts it with
-  the new settings, within seconds, by itself.
-- **A node on which guests use it** keeps its mount with the earlier settings.
-  Its guests are not disturbed. It follows as soon as the storage is free on
-  that node: migrate its guests to a node that has followed already, and it
-  follows within seconds too.
+1. Pick a node that runs no guests from the storage, or migrate its guests
+   away.
+2. On that node: `pve-leilfs remount leil1`. It checks what it can, unmounts
+   and mounts with the new settings. If guests still use the storage there, it
+   refuses and changes nothing.
+3. Check with `pve-leilfs status leil1`, then migrate guests onto this node
+   and repeat on the next one.
 
-So a change rolls through a cluster by migrating guests, without a reboot.
-`pve-leilfs status leil1` on a node says which of the two it is: "mounted with
-the current settings" or "mounted with earlier settings".
+Start with one node. If the new settings are wrong, for example a mistyped
+password, that node is left without the storage and the command says so,
+while all other nodes keep working: correct the settings, and the node mounts
+by itself. Run the command while no task creates disks or backups on the
+storage on that node.
 
-Changing the address of the master under running guests is a change to plan
-like any other storage maintenance. If the new settings are wrong, the nodes
-that followed cannot mount the storage, and the nodes that have not keep
-running: correct the settings and the first ones recover.
+A reboot of a node has the same effect as step 2.
 
 ### Upgrade the LeilFS client
 
@@ -296,15 +298,18 @@ client package on a node:
 3. Wait a moment: Proxmox VE mounts it again, with the new client. Check with
    `pve-leilfs status leil1`.
 
+`pve-leilfs remount leil1` does steps 2 and 3 in one go.
+
 ### Set or change the password
 
 In the form, the field Password is empty when you edit a storage. Leave it
-empty to keep the password, or type a new one. On the command line:
+empty to keep the password, type a new one, or tick "Remove the password". On
+the command line:
 
     pvesm set leil1 --password            # asks for the new password
     pvesm set leil1 --delete password     # the export no longer has one
 
-Nodes follow a new password like a new master, see above.
+Nodes use a new password like a new master, see above.
 
 ### Add a node to the cluster
 
@@ -363,7 +368,8 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Log says `unable to mount storage 'leil1' on ...` followed by text of `leil-mount` | `leil-mount` refused. | The text says why: often the export on the master does not allow this node or this folder. |
 | Log says `... is not valid` or `the mount option '...' is not allowed` | A setting of the storage is one the plugin does not accept. | Correct it: Edit in the web interface, or `pvesm set`. |
 | Guests on one node report I/O errors, and the log says `the process of the mount on ... was gone ("Transport endpoint is not connected"), mounting the storage again` | The mount process on this node died. The plugin has mounted the storage again, but guests that were running still hold the dead files. | Stop and start those guests (a reboot from inside the guest is not enough). New guests can start right away. Keep the log of the node for Leil Storage: `journalctl -b > node.log`. |
-| Log says `its settings changed, but the mount on node ... is in use and keeps the earlier ones` | You changed master, port, password or mount options, and guests on this node use the storage. | Nothing is wrong. Migrate the guests away when it suits; the node then follows. |
+| Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options. The node keeps its mount with the earlier ones. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
+| Editing a storage is refused with `the mount option 'sfspassword' is not accepted` | The storage has the password of the master among its mount options, from an earlier version. | Enter the password in the field Password and remove it from Mount Options. |
 | Log says `goal or trash time not set, new files get the ones of LeilFS` | LeilFS refused the goal or the trash time. The storage works, with the protection LeilFS gives by default. | The message ends with the reason. Usually the goal does not exist on the master, or the export does not allow it. Correct the goal; the node tries again within a minute. |
 | The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. Set the quota with `leil setquota -d`. |
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |

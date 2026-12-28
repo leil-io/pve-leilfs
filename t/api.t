@@ -196,6 +196,7 @@ for my $bad (
     [lfsoptions => 'x;y'], [lfsoptions => 'a=$(id)'], [lfsoptions => 'ro,,x'],
     [lfsoptions => '-o ro -x'], [lfsoptions => 'ro,NonEmpty'], [lfsoptions => 'DEBUG'],
     [lfsoptions => 'SfsMaster=other'], [lfsoptions => 'askpassword'], [lfsoptions => 'ro,SfsDelayedInit'],
+    [lfsoptions => 'sfscfgfile=/etc/x'], [lfsoptions => 'xfsmaster=other'],
     [path => 'relative'], [content => 'images,nonsense'],
     [bogus => 1],
 ) {
@@ -271,8 +272,8 @@ is(stored('s1')->{shared}, 1, 'and without the setting, the storage is shared ag
 
 # Status and images, as pvestatd and the guest tools use them
 
-# The storage is mounted with the settings it was created with. Nothing uses
-# it, so the first look at it mounts it again with the ones it has now.
+# The storage is mounted with the settings it was created with. It stays
+# that way, and says once how to change that: pve-leilfs remount.
 my $info;
 my @said;
 {
@@ -281,11 +282,15 @@ my @said;
 }
 ok($info->{s1}->{active}, 'status: active');
 ok($info->{s1}->{shared}, 'status: shared');
-is_deeply(\@said, ["storage 's1': its settings changed, mounting it again on node '$node'\n"],
-    'the storage is mounted again for its changed settings, which is said');
-is((read_lines($mount_log))[-1], "-H 192.0.2.7 -P 9500 -S /pve $path", '... with the new master and port');
+is_deeply(\@said, ["storage 's1': its settings changed since it was mounted on node '$node'. The mount keeps the earlier ones until the storage is mounted again: run 'pve-leilfs remount s1' on this node when no guest on it uses the storage, or reboot the node\n"],
+    'a storage that is mounted with earlier settings says so');
 PVE::Storage::storage_info(PVE::Storage::config()) for 1 .. 3;
-is(scalar(read_lines($mount_log)), 2, '... once');
+is(scalar(read_lines($mount_log)), 1, '... and is not mounted again by itself');
+ok(!-e $umount_log, '... or unmounted');
+
+ok(eval { $class->remount('s1', stored('s1')); 1 }, 'remount, as pve-leilfs remount does it') or diag($@);
+is((read_lines($mount_log))[-1], "-H 192.0.2.7 -P 9500 -S /pve $path", '... mounts with the new master and port');
+is_deeply([read_lines($umount_log)], [$path], '... after one unmount');
 unlink($umount_log);
 
 SKIP: {
@@ -453,12 +458,19 @@ unlike($storage_cfg, qr/Other|password/, '... and not in the configuration');
 
 $master_answers = 0;
 ($res, $err) = call('update', { storage => 'pw1', lfsmaster => '192.0.2.9' });
-like($err, qr/the LeilFS master '192\.0\.2\.9' does not answer on port 9421 from node '\Q$node\E' - not changing the storage/,
-    'a master that does not answer is refused');
-is(stored('pw1')->{lfsmaster}, 'leil-master.example.com', '... and the storage keeps its master');
-($res, $err) = call('update', { storage => 'pw1', lfsoptions => 'ro' });
-is($err, '', 'other settings can be changed while it does not answer');
+is($err, '', 'a new master is accepted without asking the network: no node mounts with it by itself');
+ok(!eval { $class->remount('pw1', stored('pw1')); 1 }, 'remount refuses while that master does not answer');
+like($@, qr/^not touching the mount of storage 'pw1': the master 192\.0\.2\.9 does not answer on port 9421 /, '... and leaves the mount');
 $master_answers = 1;
+call('update', { storage => 'pw1', lfsmaster => 'leil-master.example.com' });
+
+for my $options ('sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd') {
+    ($res, $err) = call('update', { storage => 'pw1', lfsoptions => $options });
+    like($err, qr/lfsoptions: the mount option '\w+' is not accepted for a storage that is added or changed/,
+        'a password among the mount options is refused');
+    unlike($err, qr/Secret|0123abcd/, '... without repeating it');
+}
+ok(!defined(stored('pw1')->{lfsoptions}), '... and the options are unchanged');
 
 ($res, $err) = call('update', { storage => 'pw1', delete => 'password,lfsgoal,lfstrashtime,lfsquota,lfssnapshots' });
 is($err, '', 'removal of the password and the new settings');

@@ -177,7 +177,9 @@ function params(body) {
         ['lfsoptions', 'ro,sfscfgfile=/etc/x', 'ro,cache=1'],
         ['lfsoptions', 'ro,SfsDelayedInit', 'ro,cache=1'],
         ['lfsoptions', 'askpassword', 'ro,cache=1'],
+        ['lfsoptions', 'ro,sfscfgfile=/etc/x', 'ro,cache=1'],
         ['lfsoptions', 'DEBUG', 'ro,cache=1'],
+        ['lfsoptions', 'ro,sfspassword=Secret.1', 'ro,cache=1'],
         ['password', 'two words', 'Secret.1'],
         ['lfsgoal', 'ec-4-2', 'default=2,backup=ec_8_2'],
         ['lfsgoal', 'rootdir=2', 'ec_4_2'],
@@ -243,7 +245,8 @@ function params(body) {
     );
     let text = await win.innerText();
     ok(text.includes('/mnt/pve/leil1') && text.includes('/pve') && text.includes('leil1'), 'but they are shown');
-    ok(text.includes('once nothing on it uses the storage'), 'the hint about changes is shown');
+    ok(text.includes('pve-leilfs remount'), 'the hint about changes is shown');
+    ok((await input('removepassword').count()) === 1, 'there is a box to remove the password');
     ok((await value('password')) === '', 'the password field is empty');
     await showAdvanced();
     ok(
@@ -268,6 +271,21 @@ function params(body) {
     ok(!['path', 'lfssubfolder', 'storage', 'type'].some((name) => name in changed), 'fixed settings are not sent');
     ok(changed.shared === '1' && changed.content === 'images,rootdir,backup' && changed.nodes === 'node1', 'the other settings keep their values');
     ok(!('password' in changed) && !/password/.test(changed.delete), 'an empty password field leaves the password alone');
+
+    // --- edit: remove the password
+    await pause(800);
+    await page.locator('.x-grid-item:has-text("leil1")').first().dblclick();
+    await pause(1500);
+    await win.locator('label:has-text("Remove the password")').click();
+    await pause(300);
+    ok(await input('password').isDisabled(), 'with the box ticked, no password can be typed');
+    requests.length = 0;
+    await okButton().click();
+    await pause(900);
+    let removed = params(sent('PUT') ? sent('PUT').body : '');
+    console.log(`    # ${JSON.stringify(removed)}`);
+    ok(/(^|,)password(,|$)/.test(removed.delete) && !('password' in removed) && !('removepassword' in removed),
+        'the box removes the password', removed.delete);
     ok(
         changed.lfsgoal === 'default=2,backup=ec_8_2' && changed.lfsquota === '1' && !('lfssnapshots' in changed) &&
             /lfstrashtime/.test(changed.delete) && /lfssnapshots/.test(changed.delete),

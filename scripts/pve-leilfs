@@ -16,6 +16,7 @@ my $plugin = 'PVE::Storage::Custom::LeilFSPlugin';
 sub usage {
     my ($to) = @_;
     print {$to} "usage: pve-leilfs status [<storage> ...]\n";
+    print {$to} "       pve-leilfs remount <storage>\n";
     print {$to} "       pve-leilfs help\n";
 }
 
@@ -24,7 +25,7 @@ if ($command eq 'help' || $command eq '--help' || $command eq '-h') {
     usage(\*STDOUT);
     exit(0);
 }
-if ($command ne 'status') {
+if ($command ne 'status' && $command ne 'remount' || $command eq 'remount' && @ARGV != 1) {
     usage(\*STDERR);
     exit(2);
 }
@@ -44,10 +45,33 @@ if (PVE::Storage::Plugin->lookup($plugin->type()) ne $plugin) {
     exit(2);
 }
 
+if (!PVE::Cluster::check_cfs_is_mounted(1)) {
+    print STDERR "the cluster file system (pmxcfs) is not mounted: no storage configuration to read\n";
+    exit(2);
+}
+
 my $ids = PVE::Storage::config()->{ids};
 
+if ($command eq 'remount') {
+    my ($storeid) = @ARGV;
+    my $scfg = $ids->{$storeid};
+    if (!$scfg || ($scfg->{type} // '') ne $plugin->type()) {
+        print STDERR "'$storeid' is not a storage of type '" . $plugin->type() . "'\n";
+        exit(2);
+    }
+
+    my $was_mounted = eval { $plugin->remount($storeid, $scfg) };
+    if (my $err = $@) {
+        print STDERR $err;
+        exit(1);
+    }
+    print "storage '$storeid' is mounted with its current settings"
+        . ($was_mounted ? '' : ' (it was not mounted before)') . "\n";
+    exit(0);
+}
+
 my @storeids = @ARGV;
-@storeids = sort grep { $ids->{$_}->{type} eq $plugin->type() } keys %$ids if !@storeids;
+@storeids = sort grep { ($ids->{$_}->{type} // '') eq $plugin->type() } keys %$ids if !@storeids;
 
 if (!@storeids) {
     print "no storage of type '" . $plugin->type() . "' is configured\n";
@@ -64,8 +88,8 @@ for my $storeid (@storeids) {
         $failed = 1;
         next;
     }
-    if ($scfg->{type} ne $plugin->type()) {
-        print "$storeid:\n  FAIL  this is a storage of type '$scfg->{type}', not '" . $plugin->type() . "'\n";
+    if (($scfg->{type} // '') ne $plugin->type()) {
+        print "$storeid:\n  FAIL  this is a storage of type '" . ($scfg->{type} // '') . "', not '" . $plugin->type() . "'\n";
         $failed = 1;
         next;
     }
@@ -86,11 +110,13 @@ __END__
 
 =head1 NAME
 
-pve-leilfs - look at the LeilFS storages of a Proxmox VE node
+pve-leilfs - look at the LeilFS storages of a Proxmox VE node, and mount one again
 
 =head1 SYNOPSIS
 
 B<pve-leilfs status> [I<storage> ...]
+
+B<pve-leilfs remount> I<storage>
 
 B<pve-leilfs help>
 
@@ -140,12 +166,33 @@ settings
 =back
 
 The findings are about this node. Run the command on every node to see a
-cluster.
+cluster. A storage that this node should have mounted and has not is a
+C<FAIL>.
+
+B<pve-leilfs remount> unmounts a storage on the node it is run on and mounts
+it with the settings it has now. A node keeps a mount, and the master, port,
+password and mount options it was made with, until the storage is mounted
+again; this command is how to make that happen without a reboot, also after
+an upgrade of the LeilFS client.
+
+It first checks the settings, the password file, that the master answers and
+that no other storage uses the mount point, and leaves the mount alone if a
+check fails. It unmounts with a plain C<umount>, so it refuses while a guest
+of this node uses the storage: migrate or stop those guests first.
+
+Between the unmount and the mount, for about a second, the mount point is an
+empty directory on the disk of the node. Run the command while no task
+creates disks, backups or uploads on the storage on this node. If the mount
+with the new settings fails, the storage is not mounted on this node, and the
+command says so: correct the settings, and the node mounts it by itself.
+Try a change on one node before the others.
 
 =head1 EXIT STATUS
 
-0 if no finding is a C<FAIL>, 1 if one is, 2 if the command was not called
-correctly or the plugin is not loaded.
+B<status>: 0 if no finding is a C<FAIL>, 1 if one is. B<remount>: 0 if the
+storage is mounted with its current settings, 1 if not. Both: 2 if the
+command was not called correctly, the plugin is not loaded or there is no
+storage configuration to read.
 
 =head1 SEE ALSO
 

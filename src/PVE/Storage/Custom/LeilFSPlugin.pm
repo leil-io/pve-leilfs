@@ -125,8 +125,19 @@ my %REFUSED_OPTIONS = map { $_ => 1 } qw(
     sfssubfolder fsname subtype
 );
 
-# These options carry the password of the master.
-my %PASSWORD_OPTIONS = map { $_ => 1 } qw(sfspassword sfsmd5pass);
+# The options of the list that start with 'sfs' are refused under any other
+# prefix that ends in 'fs' too, should a client take them under one.
+my $REFUSED_PREFIXED_RE = qr/^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)\z/;
+
+sub option_is_refused {
+    my ($name) = @_;
+
+    $name = lc($name);
+    return $REFUSED_OPTIONS{$name} || $name =~ $REFUSED_PREFIXED_RE ? 1 : 0;
+}
+
+# These options carry the password of the master, under any prefix.
+my $PASSWORD_OPTION_RE = qr/(?:password|md5pass)\z/;
 
 # Regular expressions for the settings, without anchors. The same expressions
 # are in www/leilfs-storage.js.
@@ -186,7 +197,8 @@ my sub printable {
 my sub mask_passwords {
     my ($text) = @_;
 
-    return $text =~ s/\b(sfspassword|sfsmd5pass)([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
+    # any option whose name ends like the two that leil-mount has for it
+    return $text =~ s/\b([a-z]*(?:password|md5pass))([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
 }
 
 # The same as printable() for the mount options, which can hold the password.
@@ -351,7 +363,7 @@ sub assert_valid_options {
             . "' is not valid: the mount option '$name' is not allowed (not allowed are "
             . join(', ', sort keys %REFUSED_OPTIONS)
             . ", in upper or lower case)\n"
-            if $REFUSED_OPTIONS{ lc($name) };
+            if option_is_refused($name);
     }
 
     return @options;
@@ -418,6 +430,25 @@ sub assert_valid_snapshot_name {
         if !defined($name) || $name !~ m/^$SNAPSHOT_NAME_RE\z/;
 
     return $name;
+}
+
+# For a storage that is added or changed: the password belongs into the
+# setting 'password'. Among the mount options it is in /etc/pve/storage.cfg
+# and on the command line of leil-mount, where every user of a node can read
+# it. A storage that has it there from an earlier version keeps working.
+sub assert_no_password_option {
+    my ($value) = @_;
+
+    for my $option (parse_options($value)) {
+        my ($name) = split(/=/, $option, 2);
+        die "lfsoptions: the mount option '$name' is not accepted for a storage that is added or"
+            . " changed. Remove it from the mount options and set the password of the master"
+            . " with the setting 'password' instead (pvesm set <ID> --password): there it is"
+            . " not readable for every user of a node.\n"
+            if lc($name) =~ $PASSWORD_OPTION_RE;
+    }
+
+    return;
 }
 
 sub assert_valid_config {
@@ -528,7 +559,7 @@ sub mount_arguments {
     if (defined($password_file)) {
         die "the storage has a password, and '$_' among its mount options - remove one of"
             . " them\n"
-            for grep { $PASSWORD_OPTIONS{ lc($_) } } map { (split(/=/, $_, 2))[0] } @options;
+            for grep { lc($_) =~ $PASSWORD_OPTION_RE } map { (split(/=/, $_, 2))[0] } @options;
         push @args, '-c', $password_file;
     }
 
@@ -749,11 +780,14 @@ my sub wait_for_mount {
     return 0;
 }
 
+# One lock per mount point for everything that mounts or unmounts on it.
 my sub mount_lock_file {
     my ($path) = @_;
 
     return "$LOCK_DIR/pve-leilfs-" . Digest::SHA::sha1_hex($path) . ".lock";
 }
+
+my $MOUNT_WHILE_LOCKED;
 
 # Mounts the storage unless it is mounted. The lock makes sure that two
 # processes of this node, for example pvestatd and an API worker, cannot both
@@ -770,48 +804,7 @@ my sub leilfs_mount {
         sub {
             return if leilfs_is_mounted($path); # read again, now that we hold the lock
             $mounted = 1;
-
-            PVE::JSONSchema::parse_storage_id($storeid);
-
-            # name the storage for a setting that is not accepted, such as a
-            # refused mount option of a storage that an earlier version added
-            my $cmd = eval {
-                assert_valid_config($scfg);
-                [scope_command($storeid, $path), mount_command($scfg, $storeid)->@*];
-            };
-            die "unable to mount storage '$storeid': $@" if $@;
-
-            $class->config_aware_base_mkdir($scfg, $path);
-            assert_mountable_directory($storeid, $path);
-
-            eval { wait_for_scope_exit($path) };
-            die "unable to mount storage '$storeid' on '$path': $@" if $@;
-
-            my @output;
-            my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };
-            eval {
-                PVE::Tools::run_command(
-                    $cmd,
-                    timeout => $MOUNT_TIMEOUT,
-                    errmsg => 'leil-mount failed',
-                    outfunc => $collect,
-                    errfunc => $collect,
-                );
-            };
-            my $err = $@;
-
-            chomp $err;
-            $err = error_without_command($err, $cmd) if $err;
-
-            # Only the mount table tells whether the file system is there: a
-            # program that goes on in the background can exit before it is.
-            return if wait_for_mount($path, $err ? 0 : $MOUNT_WAIT);
-
-            $err ||= "leil-mount exited without an error, but nothing is mounted on '$path'";
-            # the last lines that leil-mount printed, should it repeat its options
-            my @last = map { mask_passwords($_) } (@output > 3 ? @output[-3 .. -1] : @output);
-            $err .= ' - ' . join(' / ', @last) if @last;
-            die "unable to mount storage '$storeid' on '$path': $err\n";
+            $MOUNT_WHILE_LOCKED->($class, $storeid, $scfg);
         },
     );
     die $@ if $@;
@@ -820,21 +813,83 @@ my sub leilfs_mount {
     return $mounted;
 }
 
+# Mounts the storage, which is not mounted. The caller holds the lock of the
+# mount point.
+$MOUNT_WHILE_LOCKED = sub {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $path = assert_valid_path($scfg->{path});
+
+    PVE::JSONSchema::parse_storage_id($storeid);
+
+    # name the storage for a setting that is not accepted, such as a
+    # refused mount option of a storage that an earlier version added
+    my $cmd = eval {
+        assert_valid_config($scfg);
+        [scope_command($storeid, $path), mount_command($scfg, $storeid)->@*];
+    };
+    die "unable to mount storage '$storeid': $@" if $@;
+
+    $class->config_aware_base_mkdir($scfg, $path);
+    assert_mountable_directory($storeid, $path);
+
+    eval { wait_for_scope_exit($path) };
+    die "unable to mount storage '$storeid' on '$path': $@" if $@;
+
+    my @output;
+    my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };
+    eval {
+        PVE::Tools::run_command(
+            $cmd,
+            timeout => $MOUNT_TIMEOUT,
+            errmsg => 'leil-mount failed',
+            outfunc => $collect,
+            errfunc => $collect,
+        );
+    };
+    my $err = $@;
+
+    chomp $err;
+    $err = error_without_command($err, $cmd) if $err;
+
+    # Only the mount table tells whether the file system is there: a
+    # program that goes on in the background can exit before it is.
+    return if wait_for_mount($path, $err ? 0 : $MOUNT_WAIT);
+
+    $err ||= "leil-mount exited without an error, but nothing is mounted on '$path'";
+    # the last lines that leil-mount printed, should it repeat its options
+    my @last = map { mask_passwords($_) } (@output > 3 ? @output[-3 .. -1] : @output);
+    $err .= ' - ' . join(' / ', @last) if @last;
+    die "unable to mount storage '$storeid' on '$path': $err\n";
+};
+
 # Unmounts $path if a LeilFS mount is on it. Returns whether it was mounted.
+# Under the lock of the mount point, so that it cannot run into a mount that
+# another process is making there.
 sub leilfs_unmount {
     my ($path) = @_;
 
     assert_valid_path($path);
-    return 0 if !leilfs_is_mounted($path);
 
-    PVE::Tools::run_command(
-        [$UMOUNT, $path],
-        timeout => UMOUNT_TIMEOUT,
-        errmsg => "unable to unmount '$path'",
-        outfunc => sub { },
+    my $unmounted = 0;
+    PVE::Tools::lock_file(
+        mount_lock_file($path),
+        LOCK_TIMEOUT,
+        sub {
+            return if !leilfs_is_mounted($path);
+
+            PVE::Tools::run_command(
+                [$UMOUNT, $path],
+                timeout => UMOUNT_TIMEOUT,
+                errmsg => "unable to unmount '$path'",
+                outfunc => sub { },
+            );
+            $unmounted = 1;
+        },
     );
+    die $@ if $@;
 
-    return 1;
+    return $unmounted;
 }
 
 # Asks the file system on $path for the directory itself, in a child process
@@ -912,43 +967,6 @@ my sub remove_dead_mount {
     die $@ if $@;
 
     return $removed;
-}
-
-# Unmounts a storage whose settings for mounting changed, so that it gets
-# mounted with the new ones. Returns whether it is unmounted now. Only with a
-# plain 'umount', which the kernel refuses while a file on the mount is open:
-# a storage in use keeps its mount, and the settings it was mounted with.
-my sub unmount_for_new_settings {
-    my ($path) = @_;
-
-    my $unmounted = 0;
-    my $reason;
-    PVE::Tools::lock_file(
-        mount_lock_file($path),
-        LOCK_TIMEOUT,
-        sub {
-            if (!leilfs_is_mounted($path)) {
-                $unmounted = 1;
-                return;
-            }
-            eval {
-                PVE::Tools::run_command(
-                    [$UMOUNT, $path],
-                    timeout => UMOUNT_TIMEOUT,
-                    errmsg => 'umount failed',
-                    outfunc => sub { },
-                );
-            };
-            if ($@) {
-                chomp($reason = $@);
-            } else {
-                $unmounted = 1;
-            }
-        },
-    );
-    die $@ if $@;
-
-    return ($unmounted, $reason);
 }
 
 # Records of the mounts of this node
@@ -1290,23 +1308,13 @@ my sub needs_leil_tool {
     return undef;
 }
 
-my sub assert_master_reachable {
-    my ($master, $port) = @_;
-
-    die "the LeilFS master '$master' does not answer on port $port from node '"
-        . PVE::INotify::nodename()
-        . "' - not changing the storage\n"
-        if !PVE::Network::tcp_ping($master, $port, 2);
-
-    return;
-}
-
 # Runs on the node that handles the request, before the storage is written to
 # the configuration. Dying here refuses the new storage with that message.
 sub on_add_hook {
     my ($class, $storeid, $scfg, %sensitive) = @_;
 
     assert_valid_config($scfg);
+    assert_no_password_option($scfg->{lfsoptions}) if defined($scfg->{lfsoptions});
     assert_valid_password($sensitive{password}) if defined($sensitive{password});
 
     my $node = PVE::INotify::nodename();
@@ -1334,29 +1342,22 @@ sub on_add_hook {
 # were accepted by an earlier version, do not keep other settings from being
 # changed.
 #
-# Nodes that have the storage mounted and do not use it mount it again with
-# the new settings within seconds, see activate_storage(). So a new address of
-# the master has to answer before it is accepted.
+# A node that has the storage mounted keeps its mount, and what it was mounted
+# with, until the storage is mounted again there: see remount().
 sub on_update_hook {
     my ($class, $storeid, $update, %sensitive) = @_;
 
     assert_valid_master($update->{lfsmaster}) if defined($update->{lfsmaster});
     assert_valid_port($update->{lfsport}) if defined($update->{lfsport});
-    assert_valid_options($update->{lfsoptions}) if defined($update->{lfsoptions});
+    if (defined($update->{lfsoptions})) {
+        assert_valid_options($update->{lfsoptions});
+        assert_no_password_option($update->{lfsoptions});
+    }
     parse_goals($update->{lfsgoal}) if defined($update->{lfsgoal});
     assert_valid_trashtime($update->{lfstrashtime}) if defined($update->{lfstrashtime});
     assert_valid_password($sensitive{password}) if defined($sensitive{password});
 
     my $old = eval { PVE::Storage::config()->{ids}->{$storeid} } // {};
-
-    if (defined($update->{lfsmaster}) || defined($update->{lfsport})) {
-        my $master = $update->{lfsmaster} // $old->{lfsmaster};
-        my $port = $update->{lfsport} // $old->{lfsport} // DEFAULT_PORT;
-        my $changed = ($master // '') ne ($old->{lfsmaster} // '')
-            || $port != ($old->{lfsport} // DEFAULT_PORT);
-        assert_master_reachable($master, $port)
-            if $changed && defined($master) && !($update->{disable} // $old->{disable});
-    }
 
     my $node = PVE::INotify::nodename();
     my $new = { $old->%*, $update->%* };
@@ -1487,8 +1488,10 @@ sub directory_quota {
 
         my $found;
         for my $line (@lines) {
-            next if $line !~ m/^\s*\S+\s+\S+\s+[+-]{2}\s+(\d+)\s+\d+\s+(\d+)\s+\d+\s+\d+\s+\d+\s*$/;
-            $found = { used => $1 + 0, hard => $2 + 0 };
+            # a limit that is not set can be 0 or '-'
+            next
+                if $line !~ m/^\s*\S+\s+\S+\s+[+-]{2}\s+(\d+)\s+(?:\d+|-)\s+(\d+|-)\s+\d+\s+(?:\d+|-)\s+(?:\d+|-)\s*$/;
+            $found = { used => $1 + 0, hard => $2 eq '-' ? 0 : $2 + 0 };
             last;
         }
         die "the output of 'leil repquota' was not understood: '" . printable($lines[0]) . "'\n"
@@ -1674,33 +1677,33 @@ sub activate_storage {
 
     $cache->{mountdata} //= PVE::ProcFSTools::parse_proc_mounts();
 
+    # accepted for a storage of an earlier version, and worth saying once
+    warn_once($storeid, "the password of the master is among its mount options, where every user"
+            . " of a node can read it. Set it with 'pvesm set $storeid --password' and remove it"
+            . " from the mount options")
+        if defined($scfg->{lfsoptions})
+        && !eval { assert_no_password_option($scfg->{lfsoptions}); 1 }
+        && $@ =~ m/^lfsoptions: the mount option/;
+
     my $mounted = leilfs_is_mounted($path, $cache->{mountdata});
     my $signature;
 
     if ($mounted) {
         $signature = check_settings_of_mount($storeid, $scfg);
 
-        # Mounted with other settings than the storage has now: mount it again
-        # if nothing uses it.
+        # Mounted with other settings than the storage has now. The mount
+        # stays: taking it away is for the administrator to decide, with
+        # 'pve-leilfs remount'.
         my $state = read_state($storeid);
-        if (
-            defined($signature)
+        warn_once($storeid, "its settings changed since it was mounted on node '$node'. The"
+                . " mount keeps the earlier ones until the storage is mounted again: run"
+                . " 'pve-leilfs remount $storeid' on this node when no guest on it uses the"
+                . " storage, or reboot the node")
+            if defined($signature)
             && $state
             && $state->{path} eq $path
             && $state->{mount} ne ''
-            && $state->{mount} ne $signature
-        ) {
-            my ($unmounted, $reason) = unmount_for_new_settings($path);
-            if ($unmounted) {
-                warn "storage '$storeid': its settings changed, mounting it again on node '$node'\n";
-                $mounted = 0;
-            } else {
-                warn_once($storeid, "its settings changed, but the mount on node '$node' is in"
-                        . " use and keeps the earlier ones ($reason). They take effect when"
-                        . " the storage is mounted again: unmount it when no guest uses it,"
-                        . " or reboot the node");
-            }
-        }
+            && $state->{mount} ne $signature;
     }
 
     my $just_mounted = 0;
@@ -1739,6 +1742,99 @@ sub activate_storage {
         if defined($scfg->{lfsgoal}) || defined($scfg->{lfstrashtime});
 
     return;
+}
+
+=head3 remount
+
+    PVE::Storage::Custom::LeilFSPlugin->remount($storeid, $scfg);
+
+Unmounts the storage on this node and mounts it with the settings it has now.
+For the command C<pve-leilfs remount>, after a change of master, port,
+password or mount options, or after an upgrade of the LeilFS client.
+
+Everything that can be checked is checked before the mount is touched: the
+settings, the mount program, the password file, that the master answers, and
+that no other storage uses the mount point. The unmount is a plain C<umount>,
+which the kernel refuses while a file on the mount is open, so a storage that
+guests use is left as it is. The lock of the mount point is held from the
+unmount to the mount, so that no other process of this plugin mounts in
+between.
+
+What the lock cannot keep away are other programs: between the unmount and
+the mount, the mount point is an empty directory on the disk of the node, and
+a task that writes there in that moment writes to that disk. That is why this
+is a command for the administrator and nothing the plugin does by itself.
+
+=cut
+
+sub remount {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $path = assert_valid_path($scfg->{path});
+    my $node = PVE::INotify::nodename();
+
+    die "storage '$storeid' is disabled\n" if $scfg->{disable};
+    die "storage '$storeid' is not for node '$node'\n"
+        if $scfg->{nodes} && !$scfg->{nodes}->{$node};
+
+    eval {
+        assert_valid_config($scfg);
+        mount_command($scfg, $storeid);
+    };
+    die "not touching the mount of storage '$storeid': $@" if $@;
+
+    if (defined(my $master = $scfg->{lfsmaster})) {
+        my $port = $scfg->{lfsport} // DEFAULT_PORT;
+        die "not touching the mount of storage '$storeid': the master $master does not answer"
+            . " on port $port from node '$node'\n"
+            if !PVE::Network::tcp_ping($master, $port, 2);
+    }
+
+    if (my $other = configured_paths($storeid)->{$path}) {
+        die "not touching the mount of storage '$storeid': storage '$other' uses the mount"
+            . " point '$path' too\n";
+    }
+
+    my $was_mounted = 0;
+    PVE::Tools::lock_file(
+        mount_lock_file($path),
+        LOCK_TIMEOUT,
+        sub {
+            if (leilfs_is_mounted($path)) {
+                $was_mounted = 1;
+                eval {
+                    PVE::Tools::run_command(
+                        [$UMOUNT, $path],
+                        timeout => UMOUNT_TIMEOUT,
+                        errmsg => 'umount failed',
+                        outfunc => sub { },
+                    );
+                };
+                if (my $err = $@) {
+                    chomp $err;
+                    die "storage '$storeid' is in use on node '$node' and stays mounted as it"
+                        . " is ($err). Move or stop the guests that use it and try again.\n";
+                }
+            }
+
+            eval { $MOUNT_WHILE_LOCKED->($class, $storeid, $scfg) };
+            if (my $err = $@) {
+                chomp $err;
+                die "$err\nStorage '$storeid' is NOT mounted on node '$node' now. Correct its"
+                    . " settings: the node then mounts it by itself.\n"
+                    if $was_mounted;
+                die "$err\n";
+            }
+        },
+    );
+    die $@ if $@;
+
+    note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, 1);
+
+    # content directories, goals and trash time
+    $class->activate_storage($storeid, $scfg, {});
+
+    return $was_mounted;
 }
 
 sub deactivate_storage {
@@ -1815,7 +1911,7 @@ sub diagnose {
     return \@report if !defined($mounted);
 
     if (!$mounted) {
-        $add->($unused ? 'info' : 'warn', "not mounted on $path");
+        $add->($unused ? 'info' : 'fail', "not mounted on $path");
         return \@report;
     }
     $add->('ok', "mounted on $path");
@@ -1850,8 +1946,9 @@ sub diagnose {
     } elsif (defined($signature) && $state->{mount} eq $signature) {
         $add->('ok', 'it is mounted with the current settings');
     } elsif (defined($signature)) {
-        $add->('warn', 'it is mounted with earlier settings. The current ones take effect when'
-                . ' it is mounted again, which happens by itself once nothing uses it');
+        $add->('warn', "it is mounted with earlier settings. The current ones take effect when"
+                . " it is mounted again: 'pve-leilfs remount $storeid', when no guest on this"
+                . " node uses it");
     }
 
     if (defined($scfg->{lfsgoal}) || defined($scfg->{lfstrashtime})) {
@@ -2099,7 +2196,11 @@ sub clone_image {
     run_leil($SNAPSHOT_PURPOSE, TOOL_TIMEOUT, 'makesnapshot', $source, $target);
 
     # a base image is read-only, its clone must not be
-    chmod(0640, $target) or warn "unable to make '$target' writable - $!\n";
+    if (!chmod(0640, $target)) {
+        my $err = $!;
+        unlink($target);
+        die "unable to make the clone '$target' writable - $err\n";
+    }
 
     return $newvol;
 }

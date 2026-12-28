@@ -103,6 +103,11 @@ for (const name of [
 }
 
 let edit = fields(false);
+assert.deepStrictEqual(
+    Object.keys(edit.byName).filter((name) => !(name in add.byName)),
+    ['removepassword'],
+    'when editing, there is a box to remove the password',
+);
 for (const name of ['path', 'lfssubfolder']) {
     assert.strictEqual(add.byName[name].xtype, 'proxmoxtextfield', `${name} can be set when adding`);
     assert.strictEqual(edit.byName[name].xtype, 'displayfield', `${name} is only shown when editing`);
@@ -129,6 +134,20 @@ assert.strictEqual(edit.byName.password.emptyText, 'Unchanged', 'when editing, a
         sent,
         [{ lfsmaster: 'm' }, { lfsmaster: 'm' }, { lfsmaster: 'm', password: 'Secret.1' }],
         'an empty password is not sent',
+    );
+    sent.length = 0;
+    panel.onGetValues.call(me, { lfsmaster: 'm', removepassword: 1 });
+    panel.onGetValues.call(me, { removepassword: 1, password: 'typed', delete: 'lfsport' });
+    panel.onGetValues.call(me, { removepassword: 1, delete: ['lfsport', 'lfsgoal'] });
+    // through JSON: the lists come from the context that the form runs in
+    assert.deepStrictEqual(
+        JSON.parse(JSON.stringify(sent)),
+        [
+            { lfsmaster: 'm', delete: 'password' },
+            { delete: ['lfsport', 'password'] },
+            { delete: ['lfsport', 'lfsgoal', 'password'] },
+        ],
+        'the box removes the password, next to whatever else is removed',
     );
 }
 for (const name of ['lfsquota', 'lfssnapshots']) {
@@ -170,8 +189,11 @@ const values = {
             // forms that version 0.1 accepted
             'a=1, b=2', 'a=1 ,b=2', ' a=1 , b=2 ', 'cacheexpirationtime=12000 x=1',
             '-o cacheexpirationtime=12000 -o x=1', '-o a,b', 'a\tb', 'a=b c', 'a -o b',
+            // names that only contain "password"
+            'passwordfile=/x', 'nopasswords',
             // names that only contain a refused one
-            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x',
+            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
+            'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
         ],
         bad: [
             ' ', ',', 'a,,b', ',a', 'a,', 'a , , b', '-o', 'a -o', '-o -o a', '-o,a', '-x', '-oa',
@@ -180,8 +202,9 @@ const values = {
             'a,'.repeat(600) + 'a',
         ],
         refused: [
-            'askpassword', 'AskPassword', 'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x',
-            'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
+            'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
+            'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
@@ -216,6 +239,10 @@ const values = {
 function check(field, value) {
     assert.ok(field.regex || field.validator, `${field.name} is checked`);
     return field.regex ? field.regex.test(value) : field.validator(value);
+}
+for (const value of ['sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd', '-o ro -o xfspassword=x']) {
+    let result = add.byName.lfsoptions.validator(value);
+    assert.match(result, /^Use the field Password for the password, not a mount option: \w+$/, `the password is refused as mount option: ${value}`);
 }
 for (const [name, { good, bad, refused }] of Object.entries(values)) {
     let field = add.byName[name];

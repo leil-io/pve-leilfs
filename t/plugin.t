@@ -18,8 +18,10 @@ use lib "$FindBin::Bin/../src";
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use IO::Socket::INET;
-use POSIX ();
+use Digest::SHA ();
+use POSIX qw(WNOHANG);
 use Test::More;
+use Time::HiRes ();
 
 my $class;
 my $installed_plugin;
@@ -344,7 +346,8 @@ my %values = (
             'a=1, b=2', 'a=1 ,b=2', ' a=1 , b=2 ', 'cacheexpirationtime=12000 x=1',
             '-o cacheexpirationtime=12000 -o x=1', '-o a,b', "a\tb", 'a=b c', 'a -o b',
             # names that only contain a refused one
-            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x',
+            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
+            'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
         ],
         bad => [
             '', ' ', ',', 'a,,b', ',a', 'a,', 'a , , b', '-o', 'a -o', '-o -o a', '-o,a', '-x', '-oa',
@@ -354,6 +357,8 @@ my %values = (
             # refused options, whatever their case and wherever they are
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
+            'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
             'sfsmeta ro', 'a=1 subtype=b',
@@ -659,10 +664,16 @@ ok(!-e "$tmp/mnt/three/images", 'no content directory is created below an unmoun
 ok(!-e "$tmp/state/three", 'and no mount is recorded');
 
 # a password among the options is not repeated in messages
-ok(
-    !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
-    'activation fails with a password among the options',
-);
+my $password_warning = warnings_of(sub {
+    ok(
+        !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
+        'activation fails with a password among the options',
+    );
+});
+my $activation_error = $@;
+is($password_warning, "storage 'three': the password of the master is among its mount options, where every user of a node can read it. Set it with 'pvesm set three --password' and remove it from the mount options\n",
+    'a storage that has its password among the mount options is told once where it belongs');
+$@ = $activation_error;
 like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: can not connect to master$/,
     'the error names the failure');
 unlike($@, qr/Secret|sfspassword/, '... without the command and its password');
@@ -672,6 +683,8 @@ like($@, qr/^lfsoptions 'sfspassword=\*\*\*,nonempty' is not valid: the mount op
     '... and the message hides the password');
 ok(!eval { PVE::Storage::Custom::LeilFSPlugin::parse_options('sfsmd5pass = 0123abcd, ro;'); 1 }, 'so does the message for an option that is not valid');
 unlike($@, qr/0123abcd/, '... for sfsmd5pass');
+ok(!eval { PVE::Storage::Custom::LeilFSPlugin::parse_options('XfsPassword=Secret.9 ro;'); 1 }, 'and for a password option under another prefix');
+unlike($@, qr/Secret/, '... which is masked too');
 
 # leil-mount does not finish in time: Proxmox VE names the whole command in
 # its error for that, the plugin does not
@@ -883,6 +896,26 @@ EOF
 }
 
 # Deactivation
+
+# unmounting waits for the lock that mounting holds
+{
+    my $lock = "$tmp/lock/pve-leilfs-" . Digest::SHA::sha1_hex("$tmp/mnt/two") . ".lock";
+    my $pid = fork() // die "fork: $!";
+    if (!$pid) {
+        PVE::Tools::lock_file($lock, 5, sub { sleep(2) });
+        POSIX::_exit(0);
+    }
+    select(undef, undef, undef, 0.5); # the child has the lock now
+    my $started = Time::HiRes::time();
+    my $mounted_before = $class->status('two', $scfg2, {}) ? 1 : 0;
+    ok(-e $lock, 'another process holds the lock of the mount point');
+    waitpid($pid, WNOHANG) == 0 or diag('the child was gone too early');
+    unlink($umount_log);
+    PVE::Storage::Custom::LeilFSPlugin::leilfs_unmount("$tmp/mnt/two");
+    cmp_ok(Time::HiRes::time() - $started, '>', 1, 'an unmount waits until it is free');
+    waitpid($pid, 0);
+    $class->activate_storage('two', $scfg2, {}) if $mounted_before;
+}
 
 unlink($umount_log);
 ok(eval { $class->deactivate_storage('two', $scfg2, {}); 1 }, 'deactivation') or diag($@);
@@ -1155,24 +1188,30 @@ warnings_of(sub { $class->on_delete_hook('secret', $secret) });
 ok(!-e $pw_file, 'removal of the storage removes its password');
 $storage_cfg = '';
 
-# A new master has to answer
+# A change of the master is not checked against the network: no node mounts
+# with it before the administrator says so
 
 $storage_cfg = "leilfs: moved\n\tpath $tmp/mnt/moved\n\tlfsmaster old-master.example.com\n\tlfsport 9500\n";
 $master_answers = 0;
-ok(!eval { $class->on_update_hook('moved', { lfsmaster => 'new-master.example.com' }); 1 },
-    'a new master that does not answer is refused');
-is($@, "the LeilFS master 'new-master.example.com' does not answer on port 9500 from node '$node' - not changing the storage\n",
-    'with the reason, and the port of the storage');
-ok(!eval { $class->on_update_hook('moved', { lfsport => 9600 }); 1 }, 'so is a new port');
-like($@, qr/^the LeilFS master 'old-master.example.com' does not answer on port 9600 /, '... of the master of the storage');
-ok(eval { $class->on_update_hook('moved', { lfsmaster => 'old-master.example.com', lfsport => 9500 }); 1 },
-    'the master the storage has already is not asked');
-ok(eval { $class->on_update_hook('moved', { lfsoptions => 'ro' }); 1 }, 'nor is it for other settings');
-ok(eval { $class->on_update_hook('moved', { lfsmaster => 'new-master.example.com', disable => 1 }); 1 },
-    'nor for a storage that gets disabled');
+ok(eval { $class->on_update_hook('moved', { lfsmaster => 'new-master.example.com', lfsport => 9600 }); 1 },
+    'a new master and port are accepted without asking the network') or diag($@);
 $master_answers = 1;
-ok(eval { $class->on_update_hook('moved', { lfsmaster => 'new-master.example.com' }); 1 }, 'a master that answers is accepted');
 $storage_cfg = '';
+
+# The password does not go into the mount options of a storage that is added or changed
+
+for my $options ('sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd', '-o ro -o xfspassword=Secret.1') {
+    ok(!eval { $class->on_add_hook('pwopt', settings_of('pwopt', lfsoptions => $options)); 1 },
+        'add: a password among the mount options is refused');
+    like($@, qr/^lfsoptions: the mount option '\w+' is not accepted for a storage that is added or changed\. Remove it from the mount options and set the password of the master with the setting 'password' instead \(pvesm set <ID> --password\): there it is not readable for every user of a node\.$/,
+        '... with what to do instead');
+    unlike($@, qr/Secret|0123abcd/, '... and without the password');
+    ok(!eval { $class->on_update_hook('pwopt', { lfsoptions => $options }); 1 }, 'update: also');
+}
+ok(eval { $class->on_update_hook('pwopt', { content => { images => 1 } }); 1 },
+    'other settings of a storage that has one can still be changed');
+ok(eval { $class->can('assert_valid_options')->('sfspassword=Secret.1,ro'); 1 },
+    'and a storage that has one from an earlier version can still be mounted');
 
 # Goals and trash time: the settings
 
@@ -1325,6 +1364,13 @@ is_deeply(leil_calls(), [], 'the quota is remembered for a while');
     $warning = warnings_of(sub { @quota_status = $class->status('quota', $quota, {}) });
     is_deeply([$quota_status[0], $warning], [$df[0], ''], 'so it is if the tool prints nothing');
 
+    write_file("$tmp/quota-output", "Directory 4711 -- 1073741824 - 10737418240 12 - -\n");
+    @quota_status = $class->status('quota', $quota, {});
+    is($quota_status[0], $ten_gib, "limits that are not set can be '-'");
+    write_file("$tmp/quota-output", "Directory 4711 -- 1073741824 - - 12 - -\n");
+    $warning = warnings_of(sub { @quota_status = $class->status('quota', $quota, {}) });
+    is_deeply([$quota_status[0], $warning], [$df[0], ''], "... and '-' as hard limit is no quota");
+
     write_file("$tmp/quota-output", "Directory 4711 -- 1.0GiB 0 10GiB 12 0 0\n");
     $warning = warnings_of(sub {
         @quota_status = $class->status('quota', $quota, {});
@@ -1356,6 +1402,10 @@ $class->deactivate_storage('quota', $quota, {});
 # A storage that is mounted with other settings than it has now
 
 my $changed = settings_of('changed', lfsoptions => 'big_writes');
+my $changed_cfg = sub {
+    return "leilfs: changed\n\tpath $tmp/mnt/changed\n\tlfsmaster leil-master.example.com\n";
+};
+$storage_cfg = $changed_cfg->();
 unlink($mount_log, $umount_log);
 $class->activate_storage('changed', $changed, {});
 my @record = read_lines("$tmp/state/changed");
@@ -1368,43 +1418,89 @@ is_deeply([$warning, count_lines($mount_log), count_lines($umount_log)], ['', 1,
 
 # settings that do not change the mount
 $warning = warnings_of(sub { $class->activate_storage('changed', { $changed->%*, content => { images => 1 }, lfsquota => 1 }, {}) });
-is(count_lines($umount_log), 0, 'other settings do not cause a new mount');
+is($warning, '', 'other settings are not reported');
 
+# the plugin never takes a mount away by itself: it says once what to do
 $changed->{lfsoptions} = 'big_writes,cacheexpirationtime=0';
 $changed->{lfsport} = 9500;
 $warning = warnings_of(sub {
     ok(eval { $class->activate_storage('changed', $changed, {}); 1 }, 'activation after the settings changed') or diag($@);
+    $class->activate_storage('changed', $changed, {}) for 1 .. 3;
 });
-is($warning, "storage 'changed': its settings changed, mounting it again on node '$node'\n", 'says what it does');
-is_deeply([read_lines($umount_log)], ["$tmp/mnt/changed"], 'unmounts, with a plain umount');
-is((read_lines($mount_log))[-1], "-H leil-master.example.com -P 9500 -o big_writes -o cacheexpirationtime=0 $tmp/mnt/changed",
-    'and mounts with the new settings');
-is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'which are recorded');
+is($warning, "storage 'changed': its settings changed since it was mounted on node '$node'. The mount keeps the earlier ones until the storage is mounted again: run 'pve-leilfs remount changed' on this node when no guest on it uses the storage, or reboot the node\n",
+    'says once that the mount keeps the earlier settings, and how to change that');
+is_deeply([count_lines($mount_log), count_lines($umount_log)], [1, 0], 'and neither unmounts nor mounts');
+is((read_lines("$tmp/state/changed"))[1], $record[1], 'the record still has what it was mounted with');
 ok($class->status('changed', $changed, {}), 'the storage is active');
 
-# in use
+# pve-leilfs remount: the administrator mounts it again
+my $remount = sub { return $class->remount('changed', $_[0] // $changed) };
+unlink($mount_log, $umount_log);
+is(eval { $remount->() }, 1, 'remount of a storage that nothing uses') or diag($@);
+is_deeply([read_lines($umount_log)], ["$tmp/mnt/changed"], 'unmounts, with a plain umount');
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9500 -o big_writes -o cacheexpirationtime=0 $tmp/mnt/changed"],
+    'and mounts with the new settings');
+is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'which are recorded');
+$warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
+is_deeply([$warning, count_lines($umount_log)], ['', 1], 'after that, there is nothing to report');
+
+# in use: the mount stays as it is
 unlink($mount_log, $umount_log);
 write_file("$tmp/umount-fails", '');
 $changed->{lfsoptions} = 'ro';
-$warning = warnings_of(sub {
-    ok(eval { $class->activate_storage('changed', $changed, {}); 1 }, 'a storage in use stays active') or diag($@);
-    $class->activate_storage('changed', $changed, {}) for 1 .. 3;
-});
-is($warning, "storage 'changed': its settings changed, but the mount on node '$node' is in use and keeps the earlier ones (umount failed: umount: $tmp/mnt/changed: target is busy.). They take effect when the storage is mounted again: unmount it when no guest uses it, or reboot the node\n",
-    'and says once that it keeps the earlier settings');
-ok(!-e $mount_log, 'it is not mounted again');
-ok(!grep({ m/^-l / } read_lines($umount_log)), 'and never detached with umount -l');
+ok(!eval { $remount->(); 1 }, 'remount of a storage in use fails');
+is($@, "storage 'changed' is in use on node '$node' and stays mounted as it is (umount failed: umount: $tmp/mnt/changed: target is busy.). Move or stop the guests that use it and try again.\n",
+    'with the reason and what to do');
+ok(!-e $mount_log && $class->status('changed', $changed, {}), 'it is still mounted, and nothing was mounted over it');
+ok(!grep({ m/^-l / } read_lines($umount_log)), 'and it was not detached with umount -l');
 unlink("$tmp/umount-fails");
-$warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
-is((read_lines($mount_log))[-1], "-H leil-master.example.com -P 9500 -o ro $tmp/mnt/changed", 'once it is free, it is');
+
+# everything that can be checked is checked before the mount is touched
+unlink($mount_log, $umount_log);
+ok(!eval { $remount->({ $changed->%*, lfsoptions => 'nonempty' }); 1 }, 'remount with settings that are not valid');
+like($@, qr/^not touching the mount of storage 'changed': lfsoptions 'nonempty' is not valid: /, 'is refused');
+$master_answers = 0;
+ok(!eval { $remount->(); 1 }, 'remount while the master does not answer');
+is($@, "not touching the mount of storage 'changed': the master leil-master.example.com does not answer on port 9500 from node '$node'\n",
+    'is refused');
+$master_answers = 1;
+write_file("$tmp/priv/storage/changed.pw", "sfspassword=x\nnonempty\n", 0600);
+ok(!eval { $remount->(); 1 }, 'remount with a password file that was tampered with');
+like($@, qr/^not touching the mount of storage 'changed': the password file /, 'is refused');
+unlink("$tmp/priv/storage/changed.pw");
+unlink("$tmp/usr-bin/leil-mount");
+ok(!eval { $remount->(); 1 }, 'remount without leil-mount');
+like($@, qr/^not touching the mount of storage 'changed': leil-mount is not installed /, 'is refused');
+install_leil_mount('usr-bin');
+$storage_cfg = $changed_cfg->() . "\nleilfs: twin\n\tpath $tmp/mnt/changed\n";
+ok(!eval { $remount->(); 1 }, 'remount of a mount point that another storage uses too');
+is($@, "not touching the mount of storage 'changed': storage 'twin' uses the mount point '$tmp/mnt/changed' too\n", 'is refused');
+$storage_cfg = $changed_cfg->();
+ok(!eval { $remount->({ $changed->%*, disable => 1 }); 1 }, 'remount of a disabled storage is refused');
+ok(!eval { $remount->({ $changed->%*, nodes => { 'another-node' => 1 } }); 1 }, 'so is one of a storage for other nodes');
+is($@, "storage 'changed' is not for node '$node'\n", '... with the reason');
+ok(!-e $umount_log && !-e $mount_log, 'none of these touched the mount');
+
+# the new settings do not work: say that the storage is not mounted now
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho 'access denied' >&2\nexit 1\n", 0755);
+ok(!eval { $remount->(); 1 }, 'remount with settings that leil-mount does not accept');
+is($@, "unable to mount storage 'changed' on '$tmp/mnt/changed': leil-mount failed: access denied\nStorage 'changed' is NOT mounted on node '$node' now. Correct its settings: the node then mounts it by itself.\n",
+    'says why, and that the storage is not mounted now');
+ok(!$class->status('changed', $changed, {}), 'which is the case');
+install_leil_mount('usr-bin');
+unlink($mount_log, $umount_log);
+is(eval { $remount->() }, 0, 'remount of a storage that is not mounted mounts it') or diag($@);
+is_deeply([count_lines($mount_log), count_lines($umount_log)], [1, 0], 'without an unmount');
 
 # the password is part of the settings
-unlink($mount_log);
 $class->on_update_hook('changed', {}, password => 'Secret.1');
-$warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
-like((read_lines($mount_log))[-1] // '', qr/ -c \S+\/changed\.pw /, 'a new password mounts the storage again');
+isnt(($mount_arguments->($changed, 'changed'))[1], (read_lines("$tmp/state/changed"))[1],
+    'a new password is a changed setting');
+unlink($mount_log);
+$remount->();
+like((read_lines($mount_log))[-1] // '', qr/ -c \S+\/changed\.pw /, 'and remount mounts with it');
 $class->on_update_hook('changed', {}, password => undef);
-warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
+$remount->();
 
 # settings that are not accepted do not unmount anything
 unlink($mount_log, $umount_log);
@@ -1419,6 +1515,7 @@ $warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) }
 is_deeply([$warning, -e $umount_log ? 1 : 0], ['', 0], 'a mount without a record of its settings is left alone');
 is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'and gets the current settings as its record');
 $class->deactivate_storage('changed', $changed, {});
+$storage_cfg = '';
 
 # A mount whose process is gone
 
@@ -1667,7 +1764,7 @@ is_deeply(
         "ok: tool: $tmp/usr-bin/leil",
         'info: no password is set',
         'ok: the master leil-master.example.com answers on port 9421',
-        "warn: not mounted on $tmp/mnt/diag",
+        "fail: not mounted on $tmp/mnt/diag",
     ],
     'report for a storage that is not mounted',
 );
@@ -1724,7 +1821,7 @@ leil_calls();
     like(join("\n", $report->('diag', $diag)->@*), qr/^fail: the mount does not answer within 2 seconds$/m, 'a mount that does not answer');
     local $probe_result = sub { return 0 };
     like(join("\n", $report->('diag', { $diag->%*, lfsport => 9500 })->@*),
-        qr/^warn: it is mounted with earlier settings\. The current ones take effect when it is mounted again, which happens by itself once nothing uses it$/m,
+        qr/^warn: it is mounted with earlier settings\. The current ones take effect when it is mounted again: 'pve-leilfs remount diag', when no guest on this node uses it$/m,
         'a mount with earlier settings');
     like(join("\n", $report->('diag', { $diag->%*, nodes => { 'another-node' => 1 } })->@*),
         qr/^info: the storage is not for node '\Q$node\E', so it does not get mounted here$/m, 'a storage for other nodes');
@@ -1770,6 +1867,9 @@ require PVE::Network;
 \@PVE::Storage::Custom::LeilFSPlugin::LEIL_MOUNT_PATHS = ('$tmp/usr-bin/leil-mount');
 \@PVE::Storage::Custom::LeilFSPlugin::LEIL_TOOL_PATHS = ('$tmp/usr-bin/leil');
 \$PVE::Storage::Custom::LeilFSPlugin::STATE_DIR = '$tmp/state';
+\$PVE::Storage::Custom::LeilFSPlugin::LOCK_DIR = '$tmp/lock';
+\$PVE::Storage::Custom::LeilFSPlugin::UMOUNT = '$bin/umount';
+*PVE::Cluster::check_cfs_is_mounted = sub { return !-e '$tmp/no-cfs' };
 \$PVE::Storage::Custom::LeilFSPlugin::CRED_DIR = '$tmp/priv/storage';
 \$PVE::Storage::Custom::LeilFSPlugin::SYSTEMD_RUNTIME_DIR = '$tmp/no-systemd';
 \$PVE::Storage::Custom::LeilFSPlugin::PROBE_MOUNT = sub { return 0 };
@@ -1836,12 +1936,36 @@ EOF
 
     ($status, $output) = $run->('status', 'a;b');
     is_deeply([$status, $output], [2, "'a;b' is not the ID of a storage\n"], 'something that is not an ID is refused');
-    ($status, $output) = $run->('remount', 'cmd');
-    is_deeply([$status, $output], [2, "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs help\n"], 'there is no other command');
+    my $usage = "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs remount <storage>\n       pve-leilfs help\n";
+    ($status, $output) = $run->('unmount', 'cmd');
+    is_deeply([$status, $output], [2, $usage], 'there is no other command');
     ($status, $output) = $run->();
     is($status, 2, 'nor a default');
     ($status, $output) = $run->('help');
-    is_deeply([$status, $output], [0, "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs help\n"], 'help');
+    is_deeply([$status, $output], [0, $usage], 'help');
+
+    # remount
+    unlink($mount_log, $umount_log);
+    ($status, $output) = $run->('remount', 'cmd');
+    is_deeply([$status, $output], [0, "storage 'cmd' is mounted with its current settings\n"], 'pve-leilfs remount');
+    is_deeply([count_lines($umount_log), count_lines($mount_log)], [1, 1], '... unmounted and mounted once');
+    write_file("$tmp/umount-fails", '');
+    ($status, $output) = $run->('remount', 'cmd');
+    is($status, 1, 'remount of a storage in use exits with 1');
+    like($output, qr/^storage 'cmd' is in use on node '\Q$node\E' and stays mounted as it is /, '... and says why');
+    unlink("$tmp/umount-fails");
+    ($status, $output) = $run->('remount', 'other');
+    is_deeply([$status, $output], [2, "'other' is not a storage of type 'leilfs'\n"], 'remount of a storage of another type');
+    ($status, $output) = $run->('remount');
+    is_deeply([$status, $output], [2, $usage], 'remount needs a storage');
+    ($status, $output) = $run->('remount', 'cmd', 'away');
+    is_deeply([$status, $output], [2, $usage], '... and takes one only');
+
+    write_file("$tmp/no-cfs", '');
+    ($status, $output) = $run->('status');
+    is_deeply([$status, $output], [2, "the cluster file system (pmxcfs) is not mounted: no storage configuration to read\n"],
+        'without the cluster file system, the command says so');
+    unlink("$tmp/no-cfs");
 
     $storage_cfg = "dir: other\n\tpath /var/lib/other\n";
     ($status, $output) = $run->('status');

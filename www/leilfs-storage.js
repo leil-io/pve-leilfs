@@ -48,6 +48,9 @@
         'subtype',
     ];
 
+    // ... and the ones that start with 'sfs', under any other prefix that ends in 'fs'
+    const REFUSED_PREFIXED_RE = /^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)$/;
+
     // Printable characters without space , # " ' and \
     const PASSWORD_RE = /^[\x21\x24-\x26\x28-\x2b\x2d-\x5b\x5d-\x7e]{1,256}$/;
     const GOAL_NAME_RE = /^[A-Za-z0-9_]{1,32}$/;
@@ -101,8 +104,13 @@
                 }
                 // the pattern above leaves nothing in the name that needs encoding
                 let name = option.split('=')[0];
-                if (REFUSED_OPTIONS.includes(name.toLowerCase())) {
+                let lower = name.toLowerCase();
+                if (REFUSED_OPTIONS.includes(lower) || REFUSED_PREFIXED_RE.test(lower)) {
                     return gettext('This mount option is not allowed') + ': ' + name;
+                }
+                // every user of a node can read the mount options
+                if (/(?:password|md5pass)$/.test(lower)) {
+                    return gettext('Use the field Password for the password, not a mount option') + ': ' + name;
                 }
                 count++;
             }
@@ -152,9 +160,14 @@
         onGetValues: function (values) {
             let me = this;
 
-            if (!values.password) {
+            if (values.removepassword) {
+                delete values.password;
+                let other = values.delete;
+                values.delete = Ext.isArray(other) ? [...other, 'password'] : other ? [other, 'password'] : 'password';
+            } else if (!values.password) {
                 delete values.password;
             }
+            delete values.removepassword;
 
             return me.callParent([values]);
         },
@@ -252,6 +265,24 @@
                 },
             ];
 
+            if (!me.isCreate) {
+                me.column2.push({
+                    xtype: 'proxmoxcheckbox',
+                    name: 'removepassword',
+                    boxLabel: gettext('Remove the password'),
+                    checked: false,
+                    listeners: {
+                        change: function (box, checked) {
+                            let panel = box.up('inputpanel');
+                            let field = panel && panel.down('field[name=password]');
+                            if (field) {
+                                field.setDisabled(checked);
+                            }
+                        },
+                    },
+                });
+            }
+
             // Shown with 'Advanced' checked
             me.advancedColumn1 = [
                 {
@@ -320,7 +351,7 @@
                         xtype: 'displayfield',
                         userCls: 'pmx-hint',
                         value: gettext(
-                            'A node mounts the storage again for a new master, port, password or mount options once nothing on it uses the storage.',
+                            'A node keeps the master, port, password and mount options it mounted the storage with until the storage is mounted again there: "pve-leilfs remount <ID>" on the node, or a reboot.',
                         ),
                     },
                 ];

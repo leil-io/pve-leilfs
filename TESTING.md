@@ -459,28 +459,34 @@ On the cluster of test 1, VM 9001 running on node1 with its disk on `leil1`,
 nothing on `leil1` in use on node2 and node3. Note the PID in the scope of
 the mount on every node (`systemctl status pve-leilfs-mnt-pve-leil1.scope`).
 
-1. `pvesm set leil1 --lfsoptions <a valid option>`. Within 20 seconds: node2
-   and node3 have a new PID and `findmnt -no OPTIONS /mnt/pve/leil1` shows the
-   option, their log says "its settings changed, mounting it again". node1
-   has the same PID and its log says once "its settings changed, but the
-   mount on node 'node1' is in use and keeps the earlier ones". The VM never
-   notices. `pve-leilfs status leil1` says "mounted with the current
-   settings" on node2 and node3 and "mounted with earlier settings" on node1.
-2. Migrate the VM to node2. Within 20 seconds node1 follows.
-3. `pvesm set leil1 --lfsmaster <an address that does not answer>` is refused
-   with "does not answer on port ... - not changing the storage", and
-   `storage.cfg` is unchanged. `pvesm set leil1 --lfsmaster <the other name or
-   the IP address of the master>` is accepted, and the nodes follow as in
-   step 1.
-4. During step 1, start `vzdump` of a small guest to `leil1` on node3 at the
-   same moment, ten times in a loop with a new option each time. Expected:
-   a task either works or fails with a clear error and works when repeated.
-   No file may end up in `/mnt/pve/leil1` on the root disk of node3:
+1. `pvesm set leil1 --lfsoptions <a valid option>`. Expected on all three
+   nodes: the same PID as before, also after five minutes. The log says once
+   "its settings changed since it was mounted on node ...", and
+   `pve-leilfs status leil1` says "mounted with earlier settings" and exits
+   with 0. **No node unmounts anything by itself.**
+2. `pve-leilfs remount leil1` on node2. Expected: "storage 'leil1' is mounted
+   with its current settings", a new PID,
+   `findmnt -no OPTIONS /mnt/pve/leil1` shows the option, status says
+   "mounted with the current settings".
+3. The same on node1, where the VM runs: refused with "is in use on node
+   'node1' and stays mounted as it is", same PID, the VM never notices.
+   Migrate the VM to node2, run it again: now it works.
+4. `pvesm set leil1 --lfsmaster <an address that does not answer>` is
+   accepted. `pve-leilfs remount leil1` on node3 is refused with "not touching
+   the mount ...: the master ... does not answer", same PID. Set the master
+   back.
+5. Set a wrong password (needs test 18), `pve-leilfs remount` on node3:
+   expected "leil-mount failed: ..." and "Storage 'leil1' is NOT mounted on
+   node 'node3' now", exit status 1, node1 and node2 unaffected. Set the right
+   password: node3 mounts by itself within 20 seconds.
+6. In a loop of ten, on node3: `pve-leilfs remount leil1` and, at the same
+   moment, `vzdump` of a small guest to `leil1`. Expected: each task either
+   works or fails with a clear error and works when repeated. Afterwards
    `umount /mnt/pve/leil1 && ls -A /mnt/pve/leil1` shows nothing (pvestatd
-   mounts it again). **If a file is there, report it: it keeps the node from
-   mounting the storage again.**
-5. Content, nodes, pruning, `lfsgoal`, `lfsquota`: changing them gives no
-   new mount on any node.
+   mounts it again). **If a file is there, report it: it is the reason this is
+   a command and not automatic, and it keeps the node from mounting.**
+7. Two storages with the same mount point (edit `storage.cfg` by hand):
+   `pve-leilfs remount` of either is refused and names the other.
 
 ### 18. Version 0.3: the password
 
@@ -501,9 +507,11 @@ Needs G5.
    `journalctl -b | grep -c '<password>'` is 0 on all nodes.
 4. `pvesm set leilpw --password 'two words'` and `--password 'a,b'` are
    refused, and the message does not repeat them.
-5. `pvesm set leilpw --lfsoptions sfspassword=x`: accepted by the API, and the
-   next mount fails with "the storage has a password, and 'sfspassword' among
-   its mount options". Remove the option again.
+5. `pvesm set leilpw --lfsoptions sfspassword=x` is refused with "the mount
+   option 'sfspassword' is not accepted for a storage that is added or
+   changed", and so is the same in the form. A storage that has the option
+   from 0.2.0 (see test 22, step 5) is still mounted with it, and its node
+   logs once where the password belongs.
 6. `pvesm set leilpw --delete password` removes the file. `pvesm remove
    leilpw` of a storage with a password removes it too.
 
@@ -552,7 +560,11 @@ it is needed. Do not skip the verification steps.
    snapshot the guest runs `fio` with verification as in G9. Rollback to each
    snapshot: the guest boots (without RAM) or resumes (with RAM), its file
    system check is clean, and `fio --verify_only` passes on the rolled back
-   disk. Repeat ten times in a loop.
+   disk. Repeat ten times in a loop. Then repeat the whole step with the cache
+   of the disk set to "Write back", and once more without the guest agent in
+   the guest: Proxmox VE stops the VM for the moment of a snapshot either way
+   (it sends `savevm-start`), and this step checks that what QEMU had not
+   written yet is on LeilFS by then.
 3. A VM with a raw disk, an EFI disk and a TPM state on `leil1`: snapshot
    while running, rollback, boot.
 4. A VM with one raw and one qcow2 disk: snapshot and rollback work, the raw
@@ -608,7 +620,8 @@ Needs G10. Extends test 14, step 1.
 1. `pve-leilfs status` on every node, for the states of tests 17 to 21:
    mounted, not mounted, earlier settings, dead mount (while pvestatd is
    stopped), master away, disabled, restricted to other nodes. Its lines
-   match what is the case, and it exits with 1 exactly when a line is `FAIL`.
+   match what is the case, and it exits with 1 exactly when a line is `FAIL`,
+   which includes a storage that the node should have mounted and has not.
    `man pve-leilfs` is there.
 2. Import: with `import` among the content types, upload an OVA in the web
    interface and import it as a VM with its disks on `leil1`.
@@ -617,12 +630,17 @@ Needs G10. Extends test 14, step 1.
    `--content-dirs backup=backups`: each does what it does for an NFS storage.
 4. Web interface: the form has Password, and with "Advanced" Goal, Trash
    Time, "Size from Quota" and "Snapshots of Raw Images". Each is saved and
-   shown again, the password never is.
+   shown again, the password never is. "Remove the password" removes
+   `/etc/pve/priv/storage/<ID>.pw`.
 5. Upgrade from 0.2.0 with a storage mounted and in use: the package installs
    without a new mount, `/run/pve-leilfs/leil1` gets a second line within 20
-   seconds, and nothing is logged. A storage with `sfscfgfile` among its
-   options stays mounted, with one warning.
-6. `pvesm set leil1 --lfsoptions sfscfgfile=/root/x` is refused.
+   seconds, and nothing is logged. A storage with `sfspassword` among its
+   options stays mounted and is mounted again after a reboot, with one
+   warning.
+6. On one node: `leil-mount --help 2>&1 | grep -i -E 'master|port|subfolder|meta|cfgfile|password'`.
+   Every option name it lists for these is refused by the plugin (try each
+   with `pvesm set leil1 --lfsoptions <name>=x`), also under a prefix other
+   than `sfs`. Report a name that is accepted.
 
 ## Result
 
