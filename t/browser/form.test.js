@@ -43,6 +43,7 @@ const storages = [
         storage: 'leil1', type: 'leilfs', path: '/mnt/pve/leil1', lfsmaster: 'leil-master.example.com',
         lfsport: 9500, lfssubfolder: '/pve', lfsoptions: 'ro,cache=1', content: 'images,rootdir,backup',
         shared: 1, nodes: 'node1', digest: 'd1', 'prune-backups': 'keep-last=3',
+        lfsgoal: 'default=2,backup=ec_8_2', lfstrashtime: 3600, lfssnapshots: 1,
     },
 ];
 
@@ -136,12 +137,28 @@ function params(body) {
         return params(sent('POST') ? sent('POST').body : '');
     };
 
+    // the box that shows the advanced settings, at the bottom of the dialog
+    const showAdvanced = async () => {
+        if (await input('lfsgoal').isVisible()) {
+            return;
+        }
+        await win.locator('label:has-text("Advanced")').last().click();
+        await pause(400);
+    };
+
     // --- add
     ok((await openAddForm()) === 1, 'adding a storage offers LeilFS exactly once');
     let names = await win.locator('input[name]').evaluateAll((elements) => elements.map((e) => e.name));
-    for (const field of ['storage', 'lfsmaster', 'lfsport', 'lfssubfolder', 'content', 'path', 'shared', 'lfsoptions', 'nodes', 'enable']) {
+    for (const field of [
+        'storage', 'lfsmaster', 'lfsport', 'lfssubfolder', 'content', 'path', 'shared', 'lfsoptions', 'nodes', 'enable',
+        'password', 'lfsgoal', 'lfstrashtime', 'lfsquota', 'lfssnapshots',
+    ]) {
         ok(names.includes(field), `the form has the field ${field}`, names);
     }
+    ok((await input('password').getAttribute('type')) === 'password', 'the password is typed as one');
+    ok(!(await input('lfsgoal').isVisible()), 'goal, trash time, quota and snapshots are advanced settings');
+    await showAdvanced();
+    ok(await input('lfsgoal').isVisible(), '... shown with "Advanced"');
     ok(await disabled(submitButton()), 'the form cannot be sent without an ID');
     await input('storage').fill('leiltest');
     await pause(400);
@@ -157,9 +174,14 @@ function params(body) {
         ['lfsoptions', 'ro;cache', '-o ro -o cache=1'],
         ['lfsoptions', 'ro,,x', 'ro, cache=1 x'],
         ['lfsoptions', 'ro, NonEmpty', 'ro,nodebug'],
+        ['lfsoptions', 'ro,sfscfgfile=/etc/x', 'ro,cache=1'],
         ['lfsoptions', 'ro,SfsDelayedInit', 'ro,cache=1'],
         ['lfsoptions', 'askpassword', 'ro,cache=1'],
         ['lfsoptions', 'DEBUG', 'ro,cache=1'],
+        ['password', 'two words', 'Secret.1'],
+        ['lfsgoal', 'ec-4-2', 'default=2,backup=ec_8_2'],
+        ['lfsgoal', 'rootdir=2', 'ec_4_2'],
+        ['lfstrashtime', '-1', '86400'],
     ]) {
         await input(name).fill(bad);
         await pause(250);
@@ -179,6 +201,11 @@ function params(body) {
         'with the LeilFS settings',
     );
     ok(added.shared === '1' && added.disable === '0' && added.content === 'images,rootdir', 'shared, enabled, default content');
+    ok(
+        added.password === 'Secret.1' && added.lfsgoal === 'ec_4_2' && added.lfstrashtime === '86400' &&
+            !('lfsquota' in added) && !('lfssnapshots' in added),
+        'with password, goal and trash time, and without the boxes that are not checked',
+    );
     await pause(800);
     await page.keyboard.press('Escape');
     await pause(500);
@@ -191,7 +218,10 @@ function params(body) {
     console.log(`    # ${JSON.stringify(minimal)}`);
     ok(
         minimal.storage === 'leilmin' && minimal.shared === '1' &&
-            !['lfsmaster', 'lfsport', 'lfssubfolder', 'lfsoptions', 'path'].some((name) => name in minimal),
+            ![
+                'lfsmaster', 'lfsport', 'lfssubfolder', 'lfsoptions', 'path', 'password', 'lfsgoal', 'lfstrashtime',
+                'lfsquota', 'lfssnapshots', 'delete',
+            ].some((name) => name in minimal),
         'a form with only an ID sends no empty settings',
     );
     await pause(600);
@@ -213,7 +243,17 @@ function params(body) {
     );
     let text = await win.innerText();
     ok(text.includes('/mnt/pve/leil1') && text.includes('/pve') && text.includes('leil1'), 'but they are shown');
-    ok(text.includes('the next time it mounts the storage'), 'the hint about changes is shown');
+    ok(text.includes('once nothing on it uses the storage'), 'the hint about changes is shown');
+    ok((await value('password')) === '', 'the password field is empty');
+    await showAdvanced();
+    ok(
+        (await value('lfsgoal')) === 'default=2,backup=ec_8_2' && (await value('lfstrashtime')) === '3600' &&
+            (await input('lfssnapshots').isChecked()) && !(await input('lfsquota').isChecked()),
+        'edit shows goal, trash time and the two boxes',
+    );
+    await input('lfstrashtime').fill('');
+    await win.locator('label:has-text("Snapshots of Raw Images")').click();
+    await win.locator('label:has-text("Size from Quota")').click();
     await input('lfsmaster').fill('192.0.2.7');
     await input('lfsoptions').fill('');
     await input('lfsport').fill('');
@@ -227,6 +267,12 @@ function params(body) {
     ok(/lfsoptions/.test(changed.delete) && /lfsport/.test(changed.delete), 'emptied options and port are deleted', changed.delete);
     ok(!['path', 'lfssubfolder', 'storage', 'type'].some((name) => name in changed), 'fixed settings are not sent');
     ok(changed.shared === '1' && changed.content === 'images,rootdir,backup' && changed.nodes === 'node1', 'the other settings keep their values');
+    ok(!('password' in changed) && !/password/.test(changed.delete), 'an empty password field leaves the password alone');
+    ok(
+        changed.lfsgoal === 'default=2,backup=ec_8_2' && changed.lfsquota === '1' && !('lfssnapshots' in changed) &&
+            /lfstrashtime/.test(changed.delete) && /lfssnapshots/.test(changed.delete),
+        'the goal is kept, the quota switched on, trash time and snapshots removed',
+    );
     await pause(800);
 
     // --- edit a storage of an earlier version, with a refused mount option
