@@ -120,13 +120,17 @@ Create a VM or a container as usual and choose `leil1` as the storage for its
 disk. Two choices are worth a thought.
 
 **Disk format.** The default is raw. Choose qcow2 if you want snapshots of the
-VM or linked clones of a template; with raw disks, this version has neither.
+VM; with raw disks, this version has none. Linked clones of a VM template work
+with both formats.
 
 | | raw | qcow2 |
 |---|---|---|
 | Snapshots | no | yes |
-| Linked clones | as qcow2 overlays on a raw template | yes |
+| Linked clones of a VM template | yes, the clone is a qcow2 image on top of the raw template | yes |
 | Overhead | none | small |
+
+Containers always have raw disks, and a container cannot use a qcow2 image. In
+this version they have neither snapshots nor linked clones on LeilFS.
 
 **Cache mode.** Leave the disk's cache setting at its default first. If a VM
 does not start, or its disk is slow, with the default, try "Write back" and
@@ -159,17 +163,28 @@ should be treated differently:
 
 **LeilFS properties per folder.** These are set with the `leil` tool of the
 LeilFS client, on a node where the storage is mounted. New files take them
-over from the folder they are created in.
+over from the folder they are created in, not from the top folder of the
+storage.
+
+The plugin creates `dump/`, `images/` and the other folders of a storage when
+it activates it, so they exist before you can run these commands. That is why
+the goal and the trash time need `-r`. Without it only the top folder changes,
+and new disks and backups keep the old goal: you would think that they have
+more copies than they do.
 
 | Property | Command | Why you may want it |
 |---|---|---|
-| Goal (copies or erasure coding) | `leil setgoal <goal name> /mnt/pve/leil-backup` | A different protection scheme for backups than for running disks. |
-| Trash time | `leil settrashtime <seconds> /mnt/pve/leil-vm` | LeilFS keeps deleted files for this time. Until it is over, a removed disk still uses space. |
-| Quota | `leil setquota -d <soft> <hard> <soft inodes> <hard inodes> /mnt/pve/leil-vm` | A limit for this cluster. Proxmox VE keeps showing the size of the whole LeilFS. |
+| Goal (copies or erasure coding) | `leil setgoal -r <goal name> /mnt/pve/leil-backup` | A different protection scheme for backups than for running disks. |
+| Trash time | `leil settrashtime -r <seconds> /mnt/pve/leil-vm` | LeilFS keeps deleted files for this time. Until it is over, a removed disk still uses space. |
+| Quota | `leil setquota -d <soft> <hard> <soft inodes> <hard inodes> /mnt/pve/leil-vm` | A limit for this cluster. It counts everything below the folder and needs no `-r`. Proxmox VE keeps showing the size of the whole LeilFS. |
 
-Set them before the first guests are created. Changing them later does not
-change the files that exist, unless you use the `-r` option of the commands,
-which rewrites the property of every file and, for goals, moves data.
+Then look at a folder that the plugin made, for example
+`leil getgoal /mnt/pve/leil-backup/dump`. It must show the new goal.
+
+Set the properties before the first guests are created. With `-r` the commands
+also change every file that exists below the folder, and a new goal makes
+LeilFS move the data of all of them. On a storage in use, do that at a quiet
+time.
 
 <a id="mount-options"></a>
 **Mount options.** The Mount Options field takes the options of `leil-mount`,
