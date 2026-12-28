@@ -14,6 +14,9 @@ libpve-storage-custom-leilfs-perl (0.2.0) trixie; urgency=medium
     sfsport, sfssubfolder, fsname and subtype, in upper or lower case. A
     storage that has one stays in the configuration and stays mounted, but
     is not mounted again until the option is removed.
+  * Errors of a failed mount have the message of leil-mount, not its
+    command line, and messages about mount options show "***" for the value
+    of sfspassword and sfsmd5pass.
   * Run leil-mount in a systemd scope of its own, so that restarting a
     Proxmox VE service does not end the mount.
   * Unmount when the storage is removed, on all nodes of a cluster.
