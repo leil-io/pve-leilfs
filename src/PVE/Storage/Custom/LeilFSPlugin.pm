@@ -131,6 +131,13 @@ my sub printable {
     return $value =~ s/[^\x20-\x7e]/?/gr;
 }
 
+# The same for the mount options, which can hold the password of the master.
+my sub printable_options {
+    my ($value) = @_;
+
+    return printable($value =~ s/\b(sfspassword|sfsmd5pass)([ \t]*=[ \t]*)[^,\s]*/$1$2***/gir);
+}
+
 sub assert_valid_path {
     my ($path) = @_;
 
@@ -219,7 +226,7 @@ sub parse_options {
     my ($value) = @_;
 
     my $invalid = sub {
-        die "lfsoptions '" . printable($value) . "' is not valid: $_[0]\n";
+        die "lfsoptions '" . printable_options($value) . "' is not valid: $_[0]\n";
     };
 
     $invalid->("it is too long") if length($value) > $MAX_OPTIONS_LENGTH;
@@ -240,7 +247,7 @@ sub parse_options {
 
         for my $option (split(/,/, $word, -1)) {
             $invalid->("it has an empty option") if $option eq '';
-            $invalid->("'$option' is not of the form 'name' or 'name=value'")
+            $invalid->("'" . printable_options($option) . "' is not of the form 'name' or 'name=value'")
                 if $option !~ m/^$OPTION_RE\z/;
             push @options, $option;
         }
@@ -260,7 +267,7 @@ sub assert_valid_options {
     for my $option (@options) {
         my ($name) = split(/=/, $option, 2);
         die "lfsoptions '"
-            . printable($value)
+            . printable_options($value)
             . "' is not valid: the mount option '$name' is not allowed (not allowed are "
             . join(', ', sort keys %REFUSED_OPTIONS)
             . ", in upper or lower case)\n"
@@ -508,9 +515,12 @@ my sub leilfs_mount {
             my @output;
             my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };
             eval {
+                # with 'errmsg', the error does not repeat the command, which
+                # can have the password of the master among its options
                 PVE::Tools::run_command(
                     $cmd,
                     timeout => MOUNT_TIMEOUT,
+                    errmsg => 'leil-mount failed',
                     outfunc => $collect,
                     errfunc => $collect,
                 );

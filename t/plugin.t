@@ -636,10 +636,25 @@ is(scalar(grep { m{ \Q$tmp\E/mnt/two } } read_lines($mounts_file)), 1, '... for 
 write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho 'can not connect to master' >&2\nexit 1\n", 0755);
 my $scfg3 = { $scfg2->%*, path => "$tmp/mnt/three" };
 ok(!eval { $class->activate_storage('three', $scfg3, {}); 1 }, 'activation fails if leil-mount fails');
-like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': .*exit code 1 - can not connect to master$/,
+like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: can not connect to master$/,
     'the error has the message of leil-mount');
 ok(!-e "$tmp/mnt/three/images", 'no content directory is created below an unmounted path');
 ok(!-e "$tmp/state/three", 'and no mount is recorded');
+
+# a password among the options is not repeated in messages
+ok(
+    !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
+    'activation fails with a password among the options',
+);
+like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: can not connect to master$/,
+    'the error names the failure');
+unlike($@, qr/Secret|sfspassword/, '... without the command and its password');
+ok(!eval { PVE::Storage::Custom::LeilFSPlugin::assert_valid_options('sfspassword=Secret.1,nonempty'); 1 },
+    'a refused option next to a password is refused');
+like($@, qr/^lfsoptions 'sfspassword=\*\*\*,nonempty' is not valid: the mount option 'nonempty' is not allowed/,
+    '... and the message hides the password');
+ok(!eval { PVE::Storage::Custom::LeilFSPlugin::parse_options('sfsmd5pass = 0123abcd, ro;'); 1 }, 'so does the message for an option that is not valid');
+unlike($@, qr/0123abcd/, '... for sfsmd5pass');
 
 write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexit 0\n", 0755);
 {
