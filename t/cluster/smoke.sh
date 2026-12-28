@@ -110,11 +110,23 @@ else
 fi
 
 echo "== unmount and mount again, ten times, with five activations at once"
+started=$(date +%s)
 round=1
 while [ "$round" -le 10 ]; do
     if ! umount "$mountpoint"; then fail "round $round: umount"; break; fi
-    for worker in 1 2 3 4 5; do pvesm list "$id" >/dev/null 2>"$scratch/round-$round-$worker" & done
-    wait
+    pids=()
+    for worker in 1 2 3 4 5; do
+        pvesm list "$id" >/dev/null 2>"$scratch/round-$round-$worker" &
+        pids+=("$!")
+    done
+    # one 'wait' for all of them would not tell whether one failed
+    broken=0
+    for pid in "${pids[@]}"; do wait "$pid" || broken=$(( broken + 1 )); done
+    if [ "$broken" -ne 0 ]; then
+        fail "round $round: $broken of 5 activations at once failed"
+        cat "$scratch"/round-"$round"-* | sed 's/^/      | /'
+        break
+    fi
     if wait_for 30 one_mount; then :; else
         fail "round $round: $(mounts) mounts after 30 seconds"
         cat "$scratch"/round-"$round"-* | sed 's/^/      | /'
@@ -122,9 +134,15 @@ while [ "$round" -le 10 ]; do
     fi
     round=$(( round + 1 ))
 done
-[ "$round" -gt 10 ] && pass "ten rounds, one mount after each"
-if journalctl -u pvestatd -u pvedaemon --since "-5min" --no-pager | grep -q "earlier mount is still running"; then
-    fail "the log has 'the process of an earlier mount is still running': the old process needed more than 5 seconds"
+[ "$round" -gt 10 ] && pass "ten rounds, no failed activation, one mount after each"
+# The message is in the output of 'pvesm list' if that did the mount, and in
+# the log if one of the services did.
+if [ ! -e "$scratch/round-1-1" ]; then
+    note "no round ran, so nothing can be said about the scope of the old mount"
+elif ! journalctl -u pvestatd -u pvedaemon --since "@$started" --no-pager >"$scratch/journal" 2>&1; then
+    fail "the log cannot be read: $(head -n 1 "$scratch/journal")"
+elif grep -q "earlier mount is still running" "$scratch"/round-* "$scratch/journal"; then
+    fail "found 'the process of an earlier mount is still running': the old process needed more than 5 seconds"
 else
     pass "no round had to give up on the scope of the old mount"
 fi

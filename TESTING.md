@@ -9,11 +9,12 @@
 |---|---|
 | `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
-| `t/cluster/gates.sh` and `t/cluster/smoke.sh` for a real node | **written, never run** |
+| `t/cluster/gates.sh`, G1 to G3 | passed once with LeilFS 5.13.0, on a single Linux machine without Proxmox VE. **Open on a node** |
+| `t/cluster/smoke.sh` | **never run on a node**, only with stand-ins for the commands of Proxmox VE |
 | Package build, install, trigger, removal with dpkg and a dummy pve-manager | once, by hand, during development |
 | **Everything below: a Proxmox VE host, a real `leil-mount`, a real LeilFS** | **open** |
 
-Nothing in this package has run on Proxmox VE or mounted a LeilFS yet. Do not
+The plugin itself has not run on Proxmox VE or mounted a LeilFS yet. Do not
 release before the gates and tests below have passed.
 
 ## Helpers for the cluster run
@@ -24,9 +25,12 @@ release before the gates and tests below have passed.
 | `t/cluster/smoke.sh --yes <master> <subfolder>` | Adds a storage `leilsmoke`, checks mount and scope, tries input that must be refused, ten rounds of unmount and remount, an image, removal. **Changes the storage configuration.** | Parts of tests 1, 2, 5 and 10 |
 | `make check-browser` on a node | The form in the web interface of that node's version, against a stand-in API. See `t/browser/README.md`. | The form, not the plugin |
 
-Both shell scripts were written without a LeilFS or a cluster at hand. Read
-them before the first run and treat a failure of the script itself as a
-finding about the script.
+`gates.sh` prints `NOT CHECKED` for what it could not find out, and then ends
+with status 3 instead of 0. That is not a pass: do those checks by hand.
+
+Neither shell script has run on a Proxmox VE node yet. Read them before the
+first run and treat a failure of the script itself as a finding about the
+script.
 
 ## Setup
 
@@ -55,7 +59,7 @@ failure.
 |---|---|---|
 | G1 | On one node, by hand: `mkdir /mnt/g1 && leil-mount -H leil-master.example.com -P 9421 -S /pve /mnt/g1 2>&1 \| cat; echo done` | Prints `done` within a few seconds, and `ls /mnt/g1` shows the folder. A process of `leil-mount` keeps running. (The `\| cat` shows whether that process keeps the output of its parent open. If `done` only appears when the file system is unmounted, the plugin would wait 20 seconds on every mount: report it.) |
 | G2 | `findmnt -no FSTYPE /mnt/g1` | `fuse` or `fuse.<name>`. |
-| G3 | `umount /mnt/g1`, then mount again with two options, each with its own `-o`, for example `-o ro -o <another option>` | Mounts, and both options are in effect. Then `umount /mnt/g1 && rmdir /mnt/g1`. |
+| G3 | `umount /mnt/g1`, then mount again with two options, each with its own `-o`, `-o ro -o noexec`. Look at `findmnt -no OPTIONS /mnt/g1`. (Not `nodev` or `nosuid`: they are on without being asked for.) | Mounts, and both options are in effect. Then `umount /mnt/g1 && rmdir /mnt/g1`. |
 | G4 | After test 2: a VM disk on `leil1` with the default settings (cache "Default (No cache)", which opens the image with `O_DIRECT`), VM started | The VM boots. If it only starts with another cache mode, document that as a requirement before the release. |
 
 ## Tests
