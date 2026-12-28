@@ -276,6 +276,6 @@ Start with the node where the problem shows:
 | The Add dialog does not offer LeilFS | The browser has an old copy of the web interface, or the line that loads the form is missing. | Reload the browser. If that does not help: `/usr/share/pve-leilfs/webui-hook add`. |
 
 When you report a problem to Leil Storage (<support@leil.io>), include the
-versions (`pveversion -v | head -3`, `dpkg -l 'libpve-storage-custom-leilfs-perl' 'leil*'`),
+versions (`pveversion -v | head -3`, `dpkg -S "$(command -v leil-mount || command -v sfsmount)"`),
 the section of the storage in `/etc/pve/storage.cfg`, and the log lines above
 from the node concerned.

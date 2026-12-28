@@ -186,7 +186,8 @@ for my $bad (
     [lfsmaster => 'a;b'], [lfsmaster => '-m'], [lfsport => 70000], [lfssubfolder => '/a/../b'],
     [lfsoptions => 'x;y'], [lfsoptions => 'a=$(id)'], [lfsoptions => 'ro,,x'],
     [lfsoptions => '-o ro -x'], [lfsoptions => 'ro,NonEmpty'], [lfsoptions => 'DEBUG'],
-    [lfsoptions => 'SfsMaster=other'], [path => 'relative'], [content => 'images,nonsense'],
+    [lfsoptions => 'SfsMaster=other'], [lfsoptions => 'askpassword'], [lfsoptions => 'ro,SfsDelayedInit'],
+    [path => 'relative'], [content => 'images,nonsense'],
     [bogus => 1],
 ) {
     my ($key, $value) = $bad->@*;
