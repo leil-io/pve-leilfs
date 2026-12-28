@@ -294,7 +294,8 @@ subfolder.
 
 LeilFS keeps deleted files in its trash for the trash time of the folder they
 were in. If space does not come back after you removed a disk or a backup,
-that is why. `leil gettrashtime /mnt/pve/leil1` shows the time in seconds.
+that is why. `leil gettrashtime /mnt/pve/leil1/images` shows the time in
+seconds for disks, the same with `/mnt/pve/leil1/dump` for backups.
 
 ## 8. When something is wrong
 
@@ -307,7 +308,7 @@ Start with the node where the problem shows:
 | What you see | What it means | What to do |
 |---|---|---|
 | Storage inactive, log says `leil-mount is not installed on node ...` | The LeilFS client is missing on that node. | Install it. The storage becomes active by itself. |
-| Storage inactive, log says `storage 'leil1' is not online` | The node cannot reach the master on its port. | Check the master, the network and firewalls with `nc -zv <master> <port>`. Guests that run keep waiting for the master; nothing needs to be done on the nodes when it is back. |
+| Storage inactive, log says `storage 'leil1' is not online` | The node cannot reach the master on its port. | Check the master, the network and firewalls with `nc -zv <master> <port>`. Nothing needs to be done on the nodes when it is back. Guests that run wait for it, but not forever: see [After the master was away](#master-away). |
 | Log says `unable to mount storage 'leil1' on ...` followed by text of `leil-mount` | `leil-mount` refused. | The text says why: often the export on the master does not allow this node or this folder. |
 | Log says `... is not valid` or `the mount option '...' is not allowed` | A setting of the storage is one the plugin does not accept. | Correct it: Edit in the web interface, or `pvesm set`. |
 | `findmnt` shows the mount, but `ls /mnt/pve/leil1` says "Transport endpoint is not connected" | The mount process on this node has died. Guests on this node that had disks open have lost them. | Stop those guests. `umount /mnt/pve/leil1`, or `umount -l` if it says "busy". Proxmox VE mounts the storage again; start the guests. Keep the log of the node for Leil Storage. |
@@ -320,3 +321,28 @@ When you report a problem to Leil Storage (<support@leil.io>), include the
 versions (`pveversion -v | head -3`, `dpkg -S "$(command -v leil-mount || command -v sfsmount)"`),
 the section of the storage in `/etc/pve/storage.cfg`, and the log lines above
 from the node concerned.
+
+<a id="master-away"></a>
+### After the master was away
+
+Guests that run wait for the master, but not forever. With LeilFS 5.13.0 and
+the default mount options:
+
+- **A short outage**, such as a restart of the master: guests pause, and go on
+  by themselves when it is back.
+- **After about three minutes**, reads can fail. The guest then sees disk
+  errors, and may make its file system read-only.
+- **Writes** wait much longer, by calculation more than an hour. But a disk
+  that had a failed write keeps giving errors when the master is back, until
+  the guest is stopped and started.
+
+So after an outage of more than two minutes, look at the guests that ran on
+the storage: disk errors in their logs, file systems that became read-only.
+**Stop and start** those guests, and let them check their file systems. A
+reboot from inside the guest is not enough, because the node keeps the disk
+open.
+
+These times come from one test machine without Proxmox VE. The disk timeout of
+the guest itself can end the wait earlier. Test 14 in TESTING.md measures it on
+a cluster. The mount option `sfsioretries` sets how often the client tries
+again: with a higher number, guests wait longer.

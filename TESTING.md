@@ -380,10 +380,14 @@ guide; record what really happens, also where it differs from the guide.
    VMs get I/O errors, nothing is remounted over the dead mount by itself, the
    other nodes are not affected. Then follow the guide ("Transport endpoint is
    not connected") and confirm that it works as written.
-2. **Master outage.** Stop the LeilFS master for five minutes. Expected: the
-   storage is shown as offline on all nodes, pvestatd keeps reporting the
-   other storages, the VMs' I/O waits and continues when the master is back,
-   `fio` verifies. Record after how long guests see errors instead of waiting.
+2. **Master outage.** Stop the LeilFS master for one minute, then for ten.
+   Expected in both cases: the storage is shown as offline on all nodes, and
+   pvestatd keeps reporting the other storages. After one minute, the VMs' I/O
+   continues and `fio` verifies. During ten minutes, reads can fail after about
+   three (165 seconds in a test without Proxmox VE), and a disk that had a
+   failed write gives errors until its VM is stopped and started. Record after
+   how long guests see errors, for reads and for writes, what their file
+   systems do, and that a stop and start is enough.
 3. **Master failover**, if the LeilFS has a standby master: fail over under
    load. Same expectations as step 2.
 4. **A chunkserver is lost** under load, with a goal that tolerates it.
