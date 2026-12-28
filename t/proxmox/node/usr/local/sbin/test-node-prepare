@@ -10,6 +10,10 @@ set -euo pipefail
 # As systemd does on a real node, but not in a container. Otherwise services
 # with a mount namespace of their own keep a storage that was unmounted.
 mount --make-rshared /
+# On a machine with AppArmor, LXC loads a profile for each container.
+if [ -e /sys/module/apparmor ] && ! mountpoint -q /sys/kernel/security; then
+    mount -t securityfs securityfs /sys/kernel/security
+fi
 [ -d /sys/class/net/vmbr0 ] || ip link add vmbr0 type bridge
 ip link set vmbr0 up
 ssh-keygen -A >/dev/null
