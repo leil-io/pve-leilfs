@@ -127,7 +127,8 @@ my %REFUSED_OPTIONS = map { $_ => 1 } qw(
 
 # The options of the list that start with 'sfs' are refused under any other
 # prefix that ends in 'fs' too, should a client take them under one.
-my $REFUSED_PREFIXED_RE = qr/^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)\z/;
+my $REFUSED_PREFIXED_RE =
+    qr/^[a-z]*fs(?:askpassword|cfgfile|debug|delayedinit|meta|master|port|subfolder)\z/;
 
 sub option_is_refused {
     my ($name) = @_;
@@ -136,8 +137,10 @@ sub option_is_refused {
     return $REFUSED_OPTIONS{$name} || $name =~ $REFUSED_PREFIXED_RE ? 1 : 0;
 }
 
-# These options carry the password of the master, under any prefix.
-my $PASSWORD_OPTION_RE = qr/(?:password|md5pass)\z/;
+# These options carry the password of the master: 'sfspassword' and
+# 'sfsmd5pass', under any prefix that ends in 'fs' or without one. Not every
+# option whose name ends that way does: 'sfsdonotrememberpassword' is a switch.
+my $PASSWORD_OPTION_RE = qr/^(?:[a-z]*fs)?(?:password|md5pass)\z/;
 
 # Regular expressions for the settings, without anchors. The same expressions
 # are in www/leilfs-storage.js.
@@ -197,8 +200,8 @@ my sub printable {
 my sub mask_passwords {
     my ($text) = @_;
 
-    # any option whose name ends like the two that leil-mount has for it
-    return $text =~ s/\b([a-z]*(?:password|md5pass))([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
+    # the two options that leil-mount has for it, under any prefix that ends in 'fs'
+    return $text =~ s/\b((?:[a-z]*fs)?(?:password|md5pass))([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
 }
 
 # The same as printable() for the mount options, which can hold the password.
@@ -442,9 +445,10 @@ sub assert_no_password_option {
     for my $option (parse_options($value)) {
         my ($name) = split(/=/, $option, 2);
         die "lfsoptions: the mount option '$name' is not accepted for a storage that is added or"
-            . " changed. Remove it from the mount options and set the password of the master"
-            . " with the setting 'password' instead (pvesm set <ID> --password): there it is"
-            . " not readable for every user of a node.\n"
+            . " changed. Set the password of the master with the setting 'password' instead,"
+            . " where it is not readable for every user of a node, and take the option out in"
+            . " the same step: pvesm set <ID> --password --lfsoptions <the other options>, or"
+            . " --delete lfsoptions if there are no others.\n"
             if lc($name) =~ $PASSWORD_OPTION_RE;
     }
 
@@ -1679,8 +1683,9 @@ sub activate_storage {
 
     # accepted for a storage of an earlier version, and worth saying once
     warn_once($storeid, "the password of the master is among its mount options, where every user"
-            . " of a node can read it. Set it with 'pvesm set $storeid --password' and remove it"
-            . " from the mount options")
+            . " of a node can read it. Move it in one step: 'pvesm set $storeid --password"
+            . " --lfsoptions <the other options>', or '--delete lfsoptions' if there are no"
+            . " others")
         if defined($scfg->{lfsoptions})
         && !eval { assert_no_password_option($scfg->{lfsoptions}); 1 }
         && $@ =~ m/^lfsoptions: the mount option/;
@@ -1825,11 +1830,13 @@ sub remount {
                     if $was_mounted;
                 die "$err\n";
             }
+
+            # Still under the lock: another process that looks at the storage
+            # now must not find the new mount with the record of the old one.
+            note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, 1);
         },
     );
     die $@ if $@;
-
-    note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, 1);
 
     # content directories, goals and trash time
     $class->activate_storage($storeid, $scfg, {});

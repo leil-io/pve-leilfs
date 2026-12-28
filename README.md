@@ -56,7 +56,12 @@ mounted. What changes for a storage that exists:
   ones. Nothing is unmounted by itself for that, as in 0.2.0.
 - A password among the mount options (`sfspassword`, `sfsmd5pass`) is no
   longer accepted when a storage is added or changed: use the new setting
-  `password`. A storage that has one keeps working, with a warning.
+  `password`, see [Refused mount options](#refused-mount-options) for how to
+  move it. A storage that has one keeps working, with a warning, and its
+  other settings can still be changed with `pvesm set`. The form checks the
+  mount options on every save, so there such a storage can only be saved once
+  the password is moved. The setting `password` takes the password itself: a
+  storage that only has the hash (`sfsmd5pass`) needs the password to move.
 - A mount whose process is gone is replaced by a new one.
 
 ### Upgrade from 0.1.x (0.1.1 or 0.1.2)
@@ -172,17 +177,28 @@ names:
 | `sfsdelayedinit` | It lets `leil-mount` return before it has reached the master, so that a storage looks mounted while it cannot be used. |
 | `askpassword` | It makes `leil-mount` ask for a password on a terminal, which it does not have here. Use `password`. |
 
-The options of the table that start with `sfs` are also refused under any
-other prefix that ends in `fs`, should a client accept them under one.
+The options of the table that start with `sfs`, and `askpassword`, are also
+refused under any other prefix that ends in `fs`, should a client accept them
+under one.
 
 The password of the master does not belong into `lfsoptions` either: there
 it is in `/etc/pve/storage.cfg` and on the command line of `leil-mount`,
-where every user of a node can read it. `sfspassword`, `sfsmd5pass` and any
-other option whose name ends that way are refused when a storage is added or
-changed; use the setting [`password`](#password). A storage that has such an
-option from an earlier version is still mounted with it, and its node says
+where every user of a node can read it. `sfspassword` and `sfsmd5pass`, also
+under another prefix that ends in `fs`, are refused when a storage is added
+or changed; use the setting [`password`](#password). A storage that has such
+an option from an earlier version is still mounted with it, and its node says
 once in the log where the password belongs. Messages of the plugin show `***`
-for the value. A storage cannot have both.
+for the value. A storage cannot have both. `sfsdonotrememberpassword` is a
+switch and not a password, and is accepted.
+
+To move a password, set it and take the option out in one step, so that the
+storage never has both:
+
+    pvesm set leil1 --password --lfsoptions <the other options>
+    pvesm set leil1 --password --delete lfsoptions     # if there are no others
+
+In the form: type it into Password and remove it from Mount Options before
+saving.
 
 ### Password
 
@@ -467,7 +483,7 @@ time it writes the file.
 | `unable to mount storage '...' on '...': leil-mount did not finish within 20s` | `leil-mount` neither mounted nor gave up. Usually the master does not answer, or `leil-mount` stays in the foreground. |
 | `unable to mount storage '...': the password file '...' has unexpected contents` | The file with the password was changed by hand. Set the password again: `pvesm set <ID> --password`. |
 | `the storage has a password, and '...' among its mount options` | Remove `sfspassword` or `sfsmd5pass` from `lfsoptions`, or remove the password. |
-| `lfsoptions: the mount option '...' is not accepted for a storage that is added or changed` | The password of the master is among the mount options. Set it with `pvesm set <ID> --password` and remove the option. |
+| `lfsoptions: the mount option '...' is not accepted for a storage that is added or changed` | The password of the master is among the mount options. Move it in one step: `pvesm set <ID> --password --lfsoptions <the other options>`. |
 | `the password of the master is among its mount options, where every user of a node can read it` | A warning for a storage from an earlier version. It works; move the password as above. |
 | `the LeilFS tool 'leil' is not installed on node '...'` | A setting of the storage needs the `leil` tool of the LeilFS client, the message says which. |
 | `its settings changed since it was mounted on node '...'` | Master, port, password or mount options were changed. The mount keeps the earlier ones. `pve-leilfs remount <ID>` on that node, when no guest on it uses the storage, or a reboot. |

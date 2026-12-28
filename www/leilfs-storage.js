@@ -49,7 +49,11 @@
     ];
 
     // ... and the ones that start with 'sfs', under any other prefix that ends in 'fs'
-    const REFUSED_PREFIXED_RE = /^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)$/;
+    const REFUSED_PREFIXED_RE =
+        /^[a-z]*fs(?:askpassword|cfgfile|debug|delayedinit|meta|master|port|subfolder)$/;
+    // The options that carry the password. Not every option whose name ends
+    // that way does: sfsdonotrememberpassword is a switch.
+    const PASSWORD_OPTION_RE = /^(?:[a-z]*fs)?(?:password|md5pass)$/;
 
     // Printable characters without space , # " ' and \
     const PASSWORD_RE = /^[\x21\x24-\x26\x28-\x2b\x2d-\x5b\x5d-\x7e]{1,256}$/;
@@ -109,7 +113,7 @@
                     return gettext('This mount option is not allowed') + ': ' + name;
                 }
                 // every user of a node can read the mount options
-                if (/(?:password|md5pass)$/.test(lower)) {
+                if (PASSWORD_OPTION_RE.test(lower)) {
                     return gettext('Use the field Password for the password, not a mount option') + ': ' + name;
                 }
                 count++;

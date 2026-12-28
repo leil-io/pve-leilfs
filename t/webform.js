@@ -189,8 +189,9 @@ const values = {
             // forms that version 0.1 accepted
             'a=1, b=2', 'a=1 ,b=2', ' a=1 , b=2 ', 'cacheexpirationtime=12000 x=1',
             '-o cacheexpirationtime=12000 -o x=1', '-o a,b', 'a\tb', 'a=b c', 'a -o b',
-            // names that only contain "password"
-            'passwordfile=/x', 'nopasswords',
+            // names that only contain "password", or end in it without carrying one
+            'passwordfile=/x', 'nopasswords', 'sfsdonotrememberpassword', 'ro,SfsDoNotRememberPassword',
+            'nopassword',
             // names that only contain a refused one
             'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
             'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
@@ -204,6 +205,7 @@ const values = {
         refused: [
             'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
             'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'sfsaskpassword', 'XfsAskPassword',
             'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
@@ -240,7 +242,9 @@ function check(field, value) {
     assert.ok(field.regex || field.validator, `${field.name} is checked`);
     return field.regex ? field.regex.test(value) : field.validator(value);
 }
-for (const value of ['sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd', '-o ro -o xfspassword=x']) {
+for (const value of [
+    'sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd', '-o ro -o xfspassword=x', 'password=x', 'leilfsmd5pass=0',
+]) {
     let result = add.byName.lfsoptions.validator(value);
     assert.match(result, /^Use the field Password for the password, not a mount option: \w+$/, `the password is refused as mount option: ${value}`);
 }

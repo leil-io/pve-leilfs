@@ -500,18 +500,23 @@ Needs G5.
    `pvesh get /storage/leilpw` does not have the password.
 2. Edit the storage in the form without touching the password, save: the
    file is unchanged (`md5sum` before and after).
-3. `pvesm set leilpw --password` with a wrong password: idle nodes mount
-   again and fail with the message of `leil-mount`, shown as the status of
-   the storage; nodes that use it keep working. Set the right one: all nodes
-   are active again. No log has either password:
-   `journalctl -b | grep -c '<password>'` is 0 on all nodes.
+3. `pvesm set leilpw --password` with a wrong password: no node unmounts
+   anything, and each says once that the storage is mounted with earlier
+   settings. `pve-leilfs remount leilpw` on a node without guests on the
+   storage: fails with the message of `leil-mount` and "Storage 'leilpw' is
+   NOT mounted on node ... now"; the other nodes keep working. Set the right
+   password: that node mounts by itself within 20 seconds. No log has either
+   password: `journalctl -b | grep -c '<password>'` is 0 on all nodes.
 4. `pvesm set leilpw --password 'two words'` and `--password 'a,b'` are
    refused, and the message does not repeat them.
 5. `pvesm set leilpw --lfsoptions sfspassword=x` is refused with "the mount
    option 'sfspassword' is not accepted for a storage that is added or
    changed", and so is the same in the form. A storage that has the option
    from 0.2.0 (see test 22, step 5) is still mounted with it, and its node
-   logs once where the password belongs.
+   logs once where the password belongs. Move it in one step, as the message
+   says: `pvesm set <ID> --password --lfsoptions <the other options>`. The
+   storage is never refused a mount in between. `--lfsoptions
+   sfsdonotrememberpassword` is accepted, with and without a password.
 6. `pvesm set leilpw --delete password` removes the file. `pvesm remove
    leilpw` of a storage with a password removes it too.
 

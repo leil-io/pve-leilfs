@@ -348,6 +348,8 @@ my %values = (
             # names that only contain a refused one
             'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
             'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
+            # a switch of leil-mount that ends in "password" and carries none
+            'sfsdonotrememberpassword', 'ro,SfsDoNotRememberPassword',
         ],
         bad => [
             '', ' ', ',', 'a,,b', ',a', 'a,', 'a , , b', '-o', 'a -o', '-o -o a', '-o,a', '-x', '-oa',
@@ -358,6 +360,7 @@ my %values = (
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
             'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'sfsaskpassword', 'XfsAskPassword',
             'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
@@ -671,7 +674,7 @@ my $password_warning = warnings_of(sub {
     );
 });
 my $activation_error = $@;
-is($password_warning, "storage 'three': the password of the master is among its mount options, where every user of a node can read it. Set it with 'pvesm set three --password' and remove it from the mount options\n",
+is($password_warning, "storage 'three': the password of the master is among its mount options, where every user of a node can read it. Move it in one step: 'pvesm set three --password --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others\n",
     'a storage that has its password among the mount options is told once where it belongs');
 $@ = $activation_error;
 like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: can not connect to master$/,
@@ -1203,13 +1206,37 @@ $storage_cfg = '';
 for my $options ('sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd', '-o ro -o xfspassword=Secret.1') {
     ok(!eval { $class->on_add_hook('pwopt', settings_of('pwopt', lfsoptions => $options)); 1 },
         'add: a password among the mount options is refused');
-    like($@, qr/^lfsoptions: the mount option '\w+' is not accepted for a storage that is added or changed\. Remove it from the mount options and set the password of the master with the setting 'password' instead \(pvesm set <ID> --password\): there it is not readable for every user of a node\.$/,
-        '... with what to do instead');
+    like($@, qr/^lfsoptions: the mount option '\w+' is not accepted for a storage that is added or changed\. Set the password of the master with the setting 'password' instead, where it is not readable for every user of a node, and take the option out in the same step: pvesm set <ID> --password --lfsoptions <the other options>, or --delete lfsoptions if there are no others\.$/,
+        '... with what to do instead, in one step');
     unlike($@, qr/Secret|0123abcd/, '... and without the password');
     ok(!eval { $class->on_update_hook('pwopt', { lfsoptions => $options }); 1 }, 'update: also');
 }
 ok(eval { $class->on_update_hook('pwopt', { content => { images => 1 } }); 1 },
     'other settings of a storage that has one can still be changed');
+
+# sfsdonotrememberpassword is a switch of leil-mount, not a password
+for my $options ('sfsdonotrememberpassword', 'ro,SfsDoNotRememberPassword') {
+    ok(eval { $class->on_add_hook('pwopt', settings_of('pwopt', lfsoptions => $options)); 1 },
+        "add: '$options' is accepted") or diag($@);
+    ok(eval { $class->on_update_hook('pwopt', { lfsoptions => $options }); 1 }, 'update: also') or diag($@);
+}
+$class->on_update_hook('pwopt', {}, password => 'Secret.1');
+is_deeply(
+    $class->can('mount_command')->(settings_of('pwopt', lfsoptions => 'sfsdonotrememberpassword'), 'pwopt'),
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', "$tmp/priv/storage/pwopt.pw", '-o', 'sfsdonotrememberpassword', "$tmp/mnt/pwopt"],
+    'it goes together with the setting password',
+);
+$class->on_update_hook('pwopt', {}, password => undef);
+$warning = warnings_of(sub { $class->activate_storage('pwopt', settings_of('pwopt', lfsoptions => 'sfsdonotrememberpassword'), {}) });
+is($warning, '', 'and a storage that has it is not told to move a password');
+$class->deactivate_storage('pwopt', settings_of('pwopt'), {});
+is($class->can('assert_valid_options')->('sfsdonotrememberpassword=1') ? 1 : 0, 1, 'with a value it is still not taken for a password');
+
+# moving the password in one step, as the messages say
+ok(eval { $class->on_update_hook('pwopt', { lfsoptions => 'ro' }, password => 'Secret.1'); 1 },
+    'password and the other options in one change are accepted') or diag($@);
+ok(eval { $mount_arguments->(settings_of('pwopt', lfsoptions => 'ro'), 'pwopt'); 1 }, '... and can be mounted') or diag($@);
+$class->on_update_hook('pwopt', {}, password => undef);
 ok(eval { $class->can('assert_valid_options')->('sfspassword=Secret.1,ro'); 1 },
     'and a storage that has one from an earlier version can still be mounted');
 
@@ -1443,6 +1470,32 @@ is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9500 -o big_
 is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'which are recorded');
 $warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
 is_deeply([$warning, count_lines($umount_log)], ['', 1], 'after that, there is nothing to report');
+
+# the record is written before the lock of the mount point is released: a
+# process that waits for the lock finds the new mount with its new record
+{
+    $changed->{lfsoptions} = 'big_writes';
+    my $lock = "$tmp/lock/pve-leilfs-" . Digest::SHA::sha1_hex("$tmp/mnt/changed") . ".lock";
+    my $expected = ($mount_arguments->($changed, 'changed'))[1];
+    my $mounts_before = count_lines($mount_log);
+    my $pid = fork() // die "fork: $!";
+    if (!$pid) {
+        # Take the lock again and again. The first time that leil-mount has
+        # run for the remount, the record must be the new one already.
+        for (1 .. 200) {
+            my $seen;
+            PVE::Tools::lock_file($lock, 10, sub {
+                $seen = (read_lines("$tmp/state/changed"))[1] // '' if count_lines($mount_log) > $mounts_before;
+            });
+            POSIX::_exit($seen eq $expected ? 0 : 1) if defined($seen);
+            select(undef, undef, undef, 0.05);
+        }
+        POSIX::_exit(2);
+    }
+    $remount->();
+    waitpid($pid, 0);
+    is($? >> 8, 0, 'remount records the new settings while it still holds the lock');
+}
 
 # in use: the mount stays as it is
 unlink($mount_log, $umount_log);
