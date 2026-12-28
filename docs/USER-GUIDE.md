@@ -176,7 +176,7 @@ more copies than they do.
 |---|---|---|
 | Goal (copies or erasure coding) | `leil setgoal -r <goal name> /mnt/pve/leil-backup` | A different protection scheme for backups than for running disks. |
 | Trash time | `leil settrashtime -r <seconds> /mnt/pve/leil-vm` | LeilFS keeps deleted files for this time. Until it is over, a removed disk still uses space. |
-| Quota | `leil setquota -d <soft> <hard> <soft inodes> <hard inodes> /mnt/pve/leil-vm` | A limit for this cluster. It counts everything below the folder and needs no `-r`. Proxmox VE keeps showing the size of the whole LeilFS. |
+| Quota | Not with a command on `/mnt/pve/leil-vm`, see [Quota](#quota) | A limit for this cluster. Proxmox VE keeps showing the size of the whole LeilFS. |
 
 Then look at a folder that the plugin made, for example
 `leil getgoal /mnt/pve/leil-backup/dump`. It must show the new goal.
@@ -185,6 +185,32 @@ Set the properties before the first guests are created. With `-r` the commands
 also change every file that exists below the folder, and a new goal makes
 LeilFS move the data of all of them. On a storage in use, do that at a quiet
 time.
+
+<a id="quota"></a>
+**Quota.** A quota limits a folder with everything below it.
+
+> **Never set it on the mount point of a storage**, such as `/mnt/pve/leil-vm`.
+> If the storage has a subfolder, LeilFS 5.13.0 then limits the whole LeilFS
+> instead of the subfolder. Writes of everyone who uses it can fail with "Disk
+> quota exceeded", and `leil repquota -d /mnt/pve/leil-vm` does not show why.
+
+Mount the top folder of LeilFS somewhere else, and use the real path of the
+subfolder there. For a limit of 10 TiB on `/pve/vm`:
+
+    mkdir /mnt/leil-root
+    leil-mount -H <master> /mnt/leil-root
+    leil setquota -d 0 10995116277760 0 0 /mnt/leil-root/pve/vm
+    leil repquota -d /mnt/leil-root/pve/vm
+    umount /mnt/leil-root
+
+The four numbers are the soft and the hard limit in bytes, then the soft and
+the hard limit for the number of files; 0 means no limit. `leil repquota` must
+show the limit. If LeilFS does not let the node mount its top folder, do this
+on a machine that may, for example the master.
+
+On a node, `leil repquota -a /mnt/pve/leil-vm` lists the quota of the storage.
+If you set one on the mount point by mistake, take it back with the same path:
+`leil setquota -d 0 0 0 0 /mnt/pve/leil-vm`.
 
 <a id="mount-options"></a>
 **Mount options.** The Mount Options field takes the options of `leil-mount`,
