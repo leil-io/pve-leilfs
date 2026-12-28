@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+
+[Unit]
+Description=Unmount LeilFS mounts of removed Proxmox VE storages
+Documentation=file:/usr/share/doc/libpve-storage-custom-leilfs-perl/README.md
+# The plugin lists its mounts in this directory, so there is nothing to do without it.
+ConditionDirectoryNotEmpty=/run/pve-leilfs
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/share/pve-leilfs/cleanup-mounts
+# Runs every two minutes: keep the journal for what it does, not for each run.
+LogLevelMax=notice

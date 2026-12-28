@@ -1,0 +1,35 @@
+#!/usr/bin/perl
+
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Unmounts the LeilFS mounts of this node whose Proxmox VE storage has been
+# removed. Run by pve-leilfs-cleanup.timer on every node, because Proxmox VE
+# tells a storage plugin about a removal on one node only.
+
+use strict;
+use warnings;
+
+use PVE::Cluster;
+use PVE::Storage; # loads the storage plugins, including the one for LeilFS
+
+# systemd reads the '<N>' prefix as the log level: 4 is warning, 5 is notice
+my $log = sub { print STDERR "<5>$_[0]\n" };
+
+if (!PVE::Cluster::check_cfs_is_mounted(1)) {
+    exit(0); # no storage configuration to compare with, try again later
+}
+
+if (!PVE::Storage::Custom::LeilFSPlugin->can('cleanup_stale_mounts')) {
+    print STDERR "<4>the LeilFS storage plugin is not loaded, not touching any mount\n";
+    exit(0);
+}
+
+eval { PVE::Storage::Custom::LeilFSPlugin::cleanup_stale_mounts($log) };
+if (my $err = $@) {
+    chomp $err;
+    print STDERR "<4>$err\n";
+    exit(1);
+}
+
+exit(0);

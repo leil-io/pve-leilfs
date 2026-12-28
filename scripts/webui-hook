@@ -1,0 +1,121 @@
+#!/usr/bin/perl
+
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Adds or removes the one line in the page template of the Proxmox VE web
+# interface that loads the form for LeilFS storages:
+#
+#   webui-hook add      put the line right after the one that loads pvemanagerlib.js
+#   webui-hook remove   delete the line
+#   webui-hook status   say whether the line is there (exit code 0) or not (1)
+#
+# Nothing else in the template is changed, and pvemanagerlib.js is never
+# touched. 'add' can be run any number of times: the template has the line
+# exactly once afterwards.
+
+use strict;
+use warnings;
+
+use File::Basename qw(dirname);
+use File::Temp ();
+use Getopt::Long qw(GetOptions);
+
+my $template = '/usr/share/pve-manager/index.html.tpl';
+my $script = '/usr/share/pve-manager/js/leilfs-storage.js';
+my $url = '/pve2/js/leilfs-storage.js';
+
+GetOptions(
+    'template=s' => \$template, # for tests
+    'script=s' => \$script, # for tests
+) or usage();
+
+my $action = shift(@ARGV) // '';
+usage() if @ARGV || $action !~ m/^(?:add|remove|status)\z/;
+
+sub usage {
+    die "usage: $0 [--template FILE] [--script FILE] add|remove|status\n";
+}
+
+# A line is ours if it holds this script element and nothing else.
+my $our_line_re =
+    qr{^[ \t]*<script type="text/javascript" src="\Q$url\E(?:\?ver=[0-9]+)?"></script>[ \t]*\r?\n?\z};
+
+# The line of the template that loads the web interface of Proxmox VE.
+my $anchor_re = qr{<script\b[^>]*\bsrc="/pve2/js/pvemanagerlib\.js[^"]*"[^>]*>\s*</script>};
+
+sub our_line {
+    my ($anchor_line) = @_;
+
+    my ($indent) = $anchor_line =~ m/^([ \t]*)/;
+    my $eol = $anchor_line =~ m/\r\n\z/ ? "\r\n" : "\n";
+
+    # Browsers cache the file by its address, so the address changes with the file.
+    my $mtime = (stat($script))[9] // 0;
+
+    return qq{$indent<script type="text/javascript" src="$url?ver=$mtime"></script>$eol};
+}
+
+sub write_template {
+    my ($lines) = @_;
+
+    my @stat = stat($template) or die "unable to stat '$template' - $!\n";
+
+    # Write a new file and rename it, so that the web server never reads half a template.
+    my $tmp = File::Temp->new(DIR => dirname($template), TEMPLATE => '.index.html.tpl.XXXXXX');
+    print {$tmp} $lines->@* or die "unable to write '$tmp' - $!\n";
+    close($tmp) or die "unable to write '$tmp' - $!\n";
+    chmod($stat[2] & 07777, "$tmp") or die "unable to set the mode of '$tmp' - $!\n";
+    chown($stat[4], $stat[5], "$tmp"); # fails unless run by root, which only tests do not
+    rename("$tmp", $template) or die "unable to replace '$template' - $!\n";
+    $tmp->unlink_on_destroy(0);
+
+    return;
+}
+
+if (!-f $template) {
+    print "LeilFS web form: '$template' not found, nothing to do\n" if $action ne 'status';
+    exit($action eq 'status' ? 1 : 0);
+}
+
+open(my $fh, '<', $template) or die "unable to read '$template' - $!\n";
+my @old = <$fh>;
+close($fh);
+
+my @ours = grep { $_ =~ $our_line_re } @old;
+
+if ($action eq 'status') {
+    print scalar(@ours) ? "present\n" : "absent\n";
+    exit(scalar(@ours) ? 0 : 1);
+}
+
+my @new = grep { $_ !~ $our_line_re } @old;
+
+if ($action eq 'add') {
+    if (!-f $script) {
+        print "LeilFS web form: '$script' not found, not changing '$template'\n";
+        exit(0);
+    }
+
+    my ($anchor) = grep { $new[$_] =~ $anchor_re } 0 .. $#new;
+    if (!defined($anchor)) {
+        warn "LeilFS web form: '$template' has no line that loads pvemanagerlib.js, not"
+            . " changing it. The form for LeilFS storages is not loaded.\n";
+        exit(0);
+    }
+
+    # the last line of a file may lack its line feed
+    $new[$anchor] .= "\n" if $new[$anchor] !~ m/\n\z/;
+    splice(@new, $anchor + 1, 0, our_line($new[$anchor]));
+}
+
+if (join('', @new) eq join('', @old)) {
+    exit(0); # nothing to change
+}
+
+write_template(\@new);
+print "LeilFS web form: "
+    . ($action eq 'add' ? "added the line to" : "removed the line from")
+    . " '$template'\n";
+
+exit(0);

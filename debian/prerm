@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+
+set -e
+
+HOOK=/usr/share/pve-leilfs/webui-hook
+
+case "$1" in
+    remove)
+        # Delete our line from the page template, and nothing else.
+        if [ -x "$HOOK" ]; then
+            "$HOOK" remove || echo "LeilFS web form: could not update the web interface" >&2
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

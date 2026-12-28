@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# The GNU AGPL is not in /usr/share/common-licenses, so the package ships its text.
+libpve-storage-custom-leilfs-perl: extra-license-file [usr/share/doc/libpve-storage-custom-leilfs-perl/LICENSE.gz]

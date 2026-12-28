@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+
+[Unit]
+Description=Regularly unmount LeilFS mounts of removed Proxmox VE storages
+Documentation=file:/usr/share/doc/libpve-storage-custom-leilfs-perl/README.md
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

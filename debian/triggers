@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# An update of pve-manager replaces the page template of the web interface.
+# The postinst then adds the line that loads the LeilFS form again.
+interest-noawait /usr/share/pve-manager/index.html.tpl
+# Let the Proxmox VE services load the new plugin code, like libpve-storage-perl does.
+activate-noawait pve-api-updates

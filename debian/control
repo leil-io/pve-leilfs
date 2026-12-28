@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+Source: libpve-storage-custom-leilfs-perl
+Section: perl
+Priority: optional
+Maintainer: Leil Storage OÜ <support@leil.io>
+Build-Depends: debhelper-compat (= 13),
+               perl,
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: libpve-storage-custom-leilfs-perl
+Architecture: all
+Depends: libpve-common-perl,
+         libpve-storage-perl (>= 9.0),
+         ${misc:Depends},
+         ${perl:Depends},
+Recommends: pve-manager (>= 9.0),
+Description: LeilFS storage plugin for Proxmox VE
+ Adds the storage type "leilfs" to Proxmox VE 9. A storage of this type is a
+ LeilFS file system that every node mounts with leil-mount. It holds VM disks
+ (raw, qcow2, vmdk), container volumes, ISO images, container templates,
+ backups and snippets, and it is shared, so guests can be migrated live.
+ .
+ The package also adds the form for this storage type to the web interface.
+ .
+ leil-mount is part of the LeilFS client, which is not a dependency of this
+ package. Install it on every node that uses the storage.
