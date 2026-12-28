@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Copyright (C) 2026 Leil Storage OÜ -->
 
-# Test list for libpve-storage-custom-leilfs-perl 0.2.0
+# Test list for libpve-storage-custom-leilfs-perl 0.3.0
 
 ## Status
 
 | Done | By |
 |---|---|
-| `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
+| `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `leil`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
 | `t/cluster/gates.sh` and `t/cluster/smoke.sh` for a real node | **written, never run** |
 | Package build, install, trigger, removal with dpkg and a dummy pve-manager | once, by hand, during development |
@@ -15,6 +15,11 @@
 
 Nothing in this package has run on Proxmox VE or mounted a LeilFS yet. Do not
 release before the gates and tests below have passed.
+
+What is new in 0.3 has its own gates, G5 to G10, and its own tests, 17 to 22.
+The stand-in for the `leil` tool in the automated tests does what the manual
+pages say the tool does. Whether the tool does that is exactly what the gates
+check.
 
 ## Helpers for the cluster run
 
@@ -39,6 +44,9 @@ finding about the script.
 - One Linux VM (ID 9001) with the guest agent and `fio`, one container (9002).
 - For test 9: one more node, or a snapshot of one, with version 0.1.1 or
   0.1.2 (best: one of each) and a LeilFS storage that a running VM uses.
+- For G5 and test 18: an export of the master with a password. For test 19:
+  two goals that the export allows, here `2` and `ec_4_2`, and a directory
+  quota on `/pve`.
 - For test 12: a LeilFS client before 5.10.0, which has `sfsmount` and no
   `leil-mount`, on one node or to install there.
 
@@ -57,6 +65,23 @@ failure.
 | G2 | `findmnt -no FSTYPE /mnt/g1` | `fuse` or `fuse.<name>`. |
 | G3 | `umount /mnt/g1`, then mount again with two options, each with its own `-o`, for example `-o ro -o <another option>` | Mounts, and both options are in effect. Then `umount /mnt/g1 && rmdir /mnt/g1`. |
 | G4 | After test 2: a VM disk on `leil1` with the default settings (cache "Default (No cache)", which opens the image with `O_DIRECT`), VM started | The VM boots. If it only starts with another cache mode, document that as a requirement before the release. |
+
+### Gates for version 0.3
+
+G5 to G10 check what the new functions assume, see "What the plugin assumes
+about LeilFS" in README.md. Each belongs to one function: if a gate fails,
+that function must not be used until the plugin is corrected, and the others
+are not affected. Run them by hand on one node, on a scratch mount
+(`/mnt/g5`) or a scratch folder of the file system.
+
+| # | For | Check | Pass |
+|---|---|---|---|
+| G5 | `password` | With an export that needs a password: `printf 'sfspassword=%s\n' '<password>' > /root/g5.cfg; chmod 600 /root/g5.cfg`, then `leil-mount -H <master> -P 9421 -S /pve -c /root/g5.cfg /mnt/g5`. Then `ps -ef \| grep [l]eil-mount`. Repeat with a wrong password in the file, and with a password that has each of `= ! ? * $ & ( ) [ ] { } < > \| ; : / @ % + - _ . ^ ~`. | Mounts with the right password and not with the wrong one. The options on the command line (`-H`, `-P`, `-S`) still apply. The process list shows the name of the file and not the password. Every character of the list works. If one does not, it has to leave the set that the plugin accepts. |
+| G6 | `lfsgoal`, `lfstrashtime`, `lfsquota`, `lfssnapshots` | `ls -l /usr/bin/leil /usr/local/bin/leil`, on a current client and on one before 5.10.0. | On the current client, the tool is at one of the two paths. Note where it is on the older client and what it is called there: the plugin only looks for `leil`, so with another name these four settings need a current client, or the name has to be added to `@LEIL_TOOL_PATHS`. |
+| G7 | `lfsgoal`, `lfstrashtime` | In a scratch folder with a file `old`: `leil setgoal ec_4_2 <folder>`, `leil settrashtime 3600 <folder>`, then create a file `new` and a folder `sub` with a file in it. `leil getgoal` and `leil gettrashtime` on all of them. Also: both commands with two folders at once, and `leil setgoal no_such_goal <folder>; echo $?`. | `new`, `sub` and the file in it have the goal and the trash time, `old` has what it had. Two folders at once work. An unknown goal gives an error message and a status that is not 0. |
+| G8 | `lfsquota` | `leil setquota -d 0 10737418240 0 0 /mnt/g5/<folder>`, write 1 GiB into the folder, then `leil repquota -n -d /mnt/g5/<folder>`. Also on a folder without a quota, and as a user other than root. | One line of nine fields, separated by spaces: a type, an ID, two characters `+` or `-`, then plain numbers of bytes for used, soft limit and hard limit (here about `1073741824 0 10737418240`), then three numbers of inodes. Other lines start with `#`. Paste the exact output into the result: the plugin reads fields 4 and 6. Note what a folder without a quota prints. |
+| G9 | `lfssnapshots` | In a VM with a disk on LeilFS: `fio --name=t --filename=/dev/sdb --rw=randwrite --bs=4k --verify=crc32c --verify_backlog=1000 --time_based --runtime=120`. While it runs, on the node: `leil makesnapshot <image> <image>.copy`, three times with different names, and time it. Then `cmp` two of the copies, stop the VM, attach a copy as its disk and run `fio --verify_only` with the same job. On another node: `ls -l` of the copies right after they were made. Then `leil makesnapshot <image> <image>.copy` again, and with `-o`. | Each copy takes about a second or less whatever the size of the image, and has its size. The copies differ (the image was being written). `fio` reads a copy made under load without a verification error once the VM is stopped and reads from it. This shows that a copy is consistent at one moment. The other node sees a copy at once. Without `-o`, an existing target is an error with a status that is not 0. With `-o`, it is replaced. |
+| G10 | recovery | On a scratch mount: `kill -9` the process of `leil-mount`, then `stat /mnt/g5; echo $?` and `python3 -c 'import os; os.stat("/mnt/g5")'`. Mount again elsewhere, block the master with a firewall rule, and `stat` again, with `time`. | After the kill: "Transport endpoint is not connected" (`ENOTCONN`, error 107), at once and every time. With the master blocked: `stat` waits or fails with another error, never with that one. The plugin replaces a mount on the first and leaves it alone on the second. |
 
 ## Tests
 
@@ -137,7 +162,9 @@ Then `pvesm remove` `leil2`, `leil4` and `leil5`.
    running. `pvesm set leil1 --disable 0`: active again.
 
 Expected: every accepted change is in `storage.cfg` and nothing else in the
-section changed. The mount is the same one as before (same PID in the scope).
+section changed. After steps 1, 4 and 5 the mount is the same one as before
+(same PID in the scope). Steps 2 and 3 change what the storage is mounted
+with: see test 17 for what the nodes do then.
 
 ### 4. Write
 
@@ -372,10 +399,13 @@ needed to get back to normal. These define the recovery chapter of the user
 guide; record what really happens, also where it differs from the guide.
 
 1. **The mount process dies.** `systemctl kill --signal=KILL 'pve-leilfs-mnt-pve-leil1.scope'`
-   on node1. Expected by design: the storage becomes inactive on node1, the
-   VMs get I/O errors, nothing is remounted over the dead mount by itself, the
-   other nodes are not affected. Then follow the guide ("Transport endpoint is
-   not connected") and confirm that it works as written.
+   on node1. Expected by design, see also test 21: the VMs on node1 get I/O
+   errors and keep getting them. Within about 20 seconds the log of pvestatd
+   has "the process of the mount on ... was gone ..., mounting the storage
+   again", the storage is active on node1 again, and `findmnt` shows one new
+   mount. The VMs that ran have to be stopped and started, and then work. The
+   other nodes are not affected. Follow the guide ("Transport endpoint is not
+   connected") and confirm that it describes this.
 2. **Master outage.** Stop the LeilFS master for five minutes. Expected: the
    storage is shown as offline on all nodes, pvestatd keeps reporting the
    other storages, the VMs' I/O waits and continues when the master is back,
@@ -423,11 +453,188 @@ SCSI single, IO thread on.
 with `--rw=randread|randwrite --bs=4k` and `--rw=read|write --bs=1M`. Note
 the goal of the folder and the mount options used.
 
+### 17. Version 0.3: a change of the settings
+
+On the cluster of test 1, VM 9001 running on node1 with its disk on `leil1`,
+nothing on `leil1` in use on node2 and node3. Note the PID in the scope of
+the mount on every node (`systemctl status pve-leilfs-mnt-pve-leil1.scope`).
+
+1. `pvesm set leil1 --lfsoptions <a valid option>`. Within 20 seconds: node2
+   and node3 have a new PID and `findmnt -no OPTIONS /mnt/pve/leil1` shows the
+   option, their log says "its settings changed, mounting it again". node1
+   has the same PID and its log says once "its settings changed, but the
+   mount on node 'node1' is in use and keeps the earlier ones". The VM never
+   notices. `pve-leilfs status leil1` says "mounted with the current
+   settings" on node2 and node3 and "mounted with earlier settings" on node1.
+2. Migrate the VM to node2. Within 20 seconds node1 follows.
+3. `pvesm set leil1 --lfsmaster <an address that does not answer>` is refused
+   with "does not answer on port ... - not changing the storage", and
+   `storage.cfg` is unchanged. `pvesm set leil1 --lfsmaster <the other name or
+   the IP address of the master>` is accepted, and the nodes follow as in
+   step 1.
+4. During step 1, start `vzdump` of a small guest to `leil1` on node3 at the
+   same moment, ten times in a loop with a new option each time. Expected:
+   a task either works or fails with a clear error and works when repeated.
+   No file may end up in `/mnt/pve/leil1` on the root disk of node3:
+   `umount /mnt/pve/leil1 && ls -A /mnt/pve/leil1` shows nothing (pvestatd
+   mounts it again). **If a file is there, report it: it keeps the node from
+   mounting the storage again.**
+5. Content, nodes, pruning, `lfsgoal`, `lfsquota`: changing them gives no
+   new mount on any node.
+
+### 18. Version 0.3: the password
+
+Needs G5.
+
+1. Web interface: add `leilpw` for the export with a password, with the
+   password in the form. `grep -c password /etc/pve/storage.cfg` is 0.
+   `/etc/pve/priv/storage/leilpw.pw` exists on all nodes, mode 0600, with one
+   line. The storage is active on all nodes. `ps -ef | grep [l]eil-mount`
+   shows `-c /etc/pve/priv/storage/leilpw.pw` and not the password.
+   `pvesh get /storage/leilpw` does not have the password.
+2. Edit the storage in the form without touching the password, save: the
+   file is unchanged (`md5sum` before and after).
+3. `pvesm set leilpw --password` with a wrong password: idle nodes mount
+   again and fail with the message of `leil-mount`, shown as the status of
+   the storage; nodes that use it keep working. Set the right one: all nodes
+   are active again. No log has either password:
+   `journalctl -b | grep -c '<password>'` is 0 on all nodes.
+4. `pvesm set leilpw --password 'two words'` and `--password 'a,b'` are
+   refused, and the message does not repeat them.
+5. `pvesm set leilpw --lfsoptions sfspassword=x`: accepted by the API, and the
+   next mount fails with "the storage has a password, and 'sfspassword' among
+   its mount options". Remove the option again.
+6. `pvesm set leilpw --delete password` removes the file. `pvesm remove
+   leilpw` of a storage with a password removes it too.
+
+### 19. Version 0.3: goals, trash time and quota
+
+Needs G6, G7 and G8.
+
+1. `pvesm set leil1 --lfsgoal default=2,backup=ec_4_2 --lfstrashtime 3600`.
+   Within 20 seconds on each node: no warning in the log, and
+   `pve-leilfs status leil1` says "goal and trash time are set".
+   `leil getgoal` and `leil gettrashtime` on `/mnt/pve/leil1`, `images`,
+   `images/9001`, `dump` and `template/iso`: `2` everywhere but `dump`, which
+   has `ec_4_2`, and 3600.
+2. A new disk for VM 9001, a disk for a new VM, a backup, an uploaded ISO:
+   each has the goal of its directory. The disk that VM 9001 had before still
+   has its old goal.
+3. `journalctl -u pvestatd --since -10min | grep -c setgoal` and a look at
+   the master: the goal was set once per node, not every ten seconds.
+4. `pvesm set leil1 --lfsgoal no_such_goal`: accepted (the name is valid), the
+   storage stays active, the log of each node says once "goal or trash time
+   not set, new files get the ones of LeilFS - leil setgoal failed: ...", and
+   `pve-leilfs status` says "not set by this node yet". Set a goal that
+   exists: within about a minute the warning is gone from the status.
+5. `pvesm set leil1 --lfsquota 1`, with the quota of G8 on `/pve`:
+   `pvesm status` and the web interface show 10 GiB as the size of `leil1`
+   and the usage of the folder, on all nodes. Remove the quota on LeilFS:
+   within about a minute the size is that of the whole file system again,
+   without a warning. Fill the folder to its quota: the storage shows as
+   full, and a new disk fails with a clear error of LeilFS.
+6. On a node without the `leil` tool (rename it): `pvesm set leil1 --lfsquota
+   1` on that node is refused and names the tool. Set from another node, the
+   storage stays active here and the log says once why the quota is not shown.
+
+### 20. Version 0.3: snapshots and clones of raw images
+
+Needs G6 and G9. `pvesm set leil1 --lfssnapshots 1`. This is the part of 0.3
+with the most at stake: a snapshot that is not consistent is only found when
+it is needed. Do not skip the verification steps.
+
+1. VM 9001, stopped, raw disk on `leil1`: snapshot `s1`. Expected:
+   `images/9001/vm-9001-disk-0.raw.snap-s1` exists, made within a second.
+   Change data in the VM, snapshot `s2`, change again. Rollback to `s1`: the
+   VM has the data of `s1`, and `s2` is still listed and can be rolled back
+   to. Remove both: the files are gone.
+2. The same with the VM running, with "Include RAM" and without. During the
+   snapshot the guest runs `fio` with verification as in G9. Rollback to each
+   snapshot: the guest boots (without RAM) or resumes (with RAM), its file
+   system check is clean, and `fio --verify_only` passes on the rolled back
+   disk. Repeat ten times in a loop.
+3. A VM with a raw disk, an EFI disk and a TPM state on `leil1`: snapshot
+   while running, rollback, boot.
+4. A VM with one raw and one qcow2 disk: snapshot and rollback work, the raw
+   disk has a `.snap-` file, the qcow2 disk has its snapshot inside
+   (`qemu-img snapshot -l`).
+5. Container 9002 with its volume on `leil1`, running, writing in a loop:
+   snapshot, rollback, start. Its file system check is clean (`e2fsck -fn` on
+   the stopped volume). Ten times. **This checks an assumption with no gate:
+   that freezing the file systems of the container is enough for LeilFS to
+   see all of its data.**
+6. Full clone of VM 9001 from snapshot `s1`, with the VM running: the clone
+   has the data of `s1`.
+7. Convert a VM with raw disks to a template. Linked clone of it: the clone's
+   disk is `images/<ID>/vm-<ID>-disk-0.raw`, made within a second, and
+   `qemu-img info` shows no backing file. The clone boots and can be written
+   to. Remove the template while the clone exists: the clone still works. The
+   same for a container template.
+8. With `--lfssnapshots 0`: a snapshot of a raw disk is refused with a clear
+   message, a linked clone of a raw template is the qcow2 image of Proxmox VE
+   again, and the snapshots that exist can still be rolled back to and
+   removed.
+9. Remove a VM that has snapshots, with "Purge": `images/<ID>` is gone. A
+   template cannot be made of a VM with snapshots, and a disk with snapshots
+   cannot be moved to another VM.
+10. Backup of a VM with snapshots, live migration of a VM with snapshots
+    (snapshot on node1, migrate, rollback on node2), `qm rescan`: no
+    `.snap-` file is taken for a disk.
+11. Usage: note `leil dirinfo` of `images/9001` and the quota before and
+    after a snapshot of a 32 GiB disk, and after writing 1 GiB to the disk.
+    Record what a snapshot costs in the listing, in the quota and on the
+    chunkservers, for the user guide.
+
+### 21. Version 0.3: recovery
+
+Needs G10. Extends test 14, step 1.
+
+1. `kill -9` the process of the mount on a node where nothing uses `leil1`:
+   within 20 seconds it is mounted again, with a warning in the log.
+2. The same with a VM running on it, as in test 14, step 1. Then start a
+   second VM on that node without stopping the first: it starts on the new
+   mount. `findmnt /mnt/pve/leil1` shows one mount. The first VM works after
+   stop and start. No unit `pve-leilfs-*` is left in the state failed.
+3. Kill the new process three times within a minute: the plugin replaces the
+   mount once in that minute and again after it, and the node stays usable.
+4. Block the master with a firewall rule on node1 for five minutes: the
+   storage is offline on node1, **nothing is unmounted or mounted**
+   (`journalctl`, same PID in the scope), and it is back by itself afterwards.
+5. With HA: the VM of step 2 as an HA resource. Record what the HA manager
+   does when its disk gets I/O errors, for the guide.
+
+### 22. Version 0.3: the rest
+
+1. `pve-leilfs status` on every node, for the states of tests 17 to 21:
+   mounted, not mounted, earlier settings, dead mount (while pvestatd is
+   stopped), master away, disabled, restricted to other nodes. Its lines
+   match what is the case, and it exits with 1 exactly when a line is `FAIL`.
+   `man pve-leilfs` is there.
+2. Import: with `import` among the content types, upload an OVA in the web
+   interface and import it as a VM with its disks on `leil1`.
+3. `pvesm set leil1 --format qcow2`: a new disk without a chosen format is
+   qcow2. `--preallocation off`, `--bwlimit migration=10000`,
+   `--content-dirs backup=backups`: each does what it does for an NFS storage.
+4. Web interface: the form has Password, and with "Advanced" Goal, Trash
+   Time, "Size from Quota" and "Snapshots of Raw Images". Each is saved and
+   shown again, the password never is.
+5. Upgrade from 0.2.0 with a storage mounted and in use: the package installs
+   without a new mount, `/run/pve-leilfs/leil1` gets a second line within 20
+   seconds, and nothing is logged. A storage with `sfscfgfile` among its
+   options stays mounted, with one warning.
+6. `pvesm set leil1 --lfsoptions sfscfgfile=/root/x` is refused.
+
 ## Result
 
 | Test | Proxmox VE version | Date | Result | Notes |
 |---|---|---|---|---|
 | G1 to G4 | | | | |
+| G5 Password file | | | | |
+| G6 Tool name | | | | |
+| G7 Goal and trash time | | | | |
+| G8 Quota output | | | | |
+| G9 Copies under load | | | | |
+| G10 Dead mount | | | | |
 | 1 Add, web interface | | | | |
 | 2 Add, command line | | | | |
 | 3 Edit | | | | |
@@ -445,3 +652,9 @@ the goal of the folder and the mount options used.
 | 14 Failures | | | | |
 | 15 Soak | | | | |
 | 16 Performance baseline | | | | |
+| 17 Change of the settings | | | | |
+| 18 Password | | | | |
+| 19 Goals, trash time, quota | | | | |
+| 20 Snapshots and clones | | | | |
+| 21 Recovery | | | | |
+| 22 The rest of 0.3 | | | | |
