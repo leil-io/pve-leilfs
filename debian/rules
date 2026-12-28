@@ -9,3 +9,7 @@
 override_dh_installsystemd:
 	dh_installsystemd --name=pve-leilfs-cleanup --no-enable --no-start pve-leilfs-cleanup.service
 	dh_installsystemd --name=pve-leilfs-cleanup pve-leilfs-cleanup.timer
+
+# The guides link to each other and to their images by name.
+override_dh_compress:
+	dh_compress -X.md
