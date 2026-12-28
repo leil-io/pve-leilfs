@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+
+%:
+	dh $@
+
+# Enable and start the timer. The service is only ever started by the timer.
+override_dh_installsystemd:
+	dh_installsystemd --name=pve-leilfs-cleanup --no-enable --no-start pve-leilfs-cleanup.service
+	dh_installsystemd --name=pve-leilfs-cleanup pve-leilfs-cleanup.timer

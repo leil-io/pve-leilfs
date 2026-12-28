@@ -1,0 +1,28 @@
+libpve-storage-custom-leilfs-perl (0.2.0) trixie; urgency=medium
+
+  * New implementation of the storage plugin for Proxmox VE 9 (storage API
+    versions 12 to 17), written against the Proxmox VE source code. The
+    storage type and its settings keep their names: leilfs, path, lfsmaster,
+    lfsport, lfssubfolder and lfsoptions.
+  * Mount with leil-mount from /usr/bin or /usr/local/bin, or with sfsmount
+    from there for LeilFS clients before 5.10.0. Never mount twice, and
+    never through a shell.
+  * Check all settings before they are used. Settings of versions 0.1.1 and
+    0.1.2 stay valid: host names with "_", subfolders without a leading "/",
+    and mount options separated by spaces or with "-o" in front.
+  * Refuse the mount options debug, nonempty, sfsdebug, sfsmeta, sfsmaster,
+    sfsport, sfssubfolder, fsname and subtype, in upper or lower case. A
+    storage that has one stays in the configuration and stays mounted, but
+    is not mounted again until the option is removed.
+  * Run leil-mount in a systemd scope of its own, so that restarting a
+    Proxmox VE service does not end the mount.
+  * Unmount when the storage is removed, on all nodes of a cluster.
+  * A LeilFS storage is shared unless its definition says "shared 0".
+  * Web interface: the form is in its own file, loaded by one line in
+    index.html.tpl. A dpkg trigger adds the line again after an update of
+    pve-manager, and removing the package deletes it. pvemanagerlib.js is not
+    modified.
+  * After an upgrade from 0.1.1 or 0.1.2, run
+    "apt install --reinstall pve-manager".
+
+ -- Leil Storage OÜ <support@leil.io>  Mon, 28 Dec 2026 15:00:00 +0200

@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+
+set -e
+
+HOOK=/usr/share/pve-leilfs/webui-hook
+
+case "$1" in
+    configure|triggered)
+        # 'triggered' means that a package replaced the page template of the
+        # web interface, that is, pve-manager was installed or updated.
+        # A problem with the web form must not fail the installation.
+        if [ -x "$HOOK" ]; then
+            "$HOOK" add || echo "LeilFS web form: could not update the web interface" >&2
+        fi
+
+        if [ "$1" = configure ] && [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.2.0; then
+            printf '\nNOTE: upgraded the LeilFS storage plugin from version %s.\n' "$2"
+            printf 'Run "apt install --reinstall pve-manager" now to restore the original\n'
+            printf 'files of the web interface. The LeilFS form is added again automatically.\n\n'
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0
