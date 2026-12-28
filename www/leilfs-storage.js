@@ -37,6 +37,7 @@
         'askpassword',
         'debug',
         'nonempty',
+        'sfscfgfile',
         'sfsdebug',
         'sfsdelayedinit',
         'sfsmeta',
@@ -46,6 +47,9 @@
         'fsname',
         'subtype',
     ];
+
+    // ... and the ones that start with 'sfs', under any other prefix that ends in 'fs'
+    const REFUSED_PREFIXED_RE = /^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)$/;
 
     const DEFAULT_PORT = 9421;
 
@@ -94,7 +98,8 @@
                 }
                 // the pattern above leaves nothing in the name that needs encoding
                 let name = option.split('=')[0];
-                if (REFUSED_OPTIONS.includes(name.toLowerCase())) {
+                let lower = name.toLowerCase();
+                if (REFUSED_OPTIONS.includes(lower) || REFUSED_PREFIXED_RE.test(lower)) {
                     return gettext('This mount option is not allowed') + ': ' + name;
                 }
                 count++;

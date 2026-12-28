@@ -10,9 +10,9 @@ libpve-storage-custom-leilfs-perl (0.2.0) trixie; urgency=medium
   * Check all settings before they are used. Settings of versions 0.1.1 and
     0.1.2 stay valid: host names with "_", subfolders without a leading "/",
     and mount options separated by spaces or with "-o" in front.
-  * Refuse the mount options askpassword, debug, nonempty, sfsdebug,
-    sfsdelayedinit, sfsmeta, sfsmaster, sfsport, sfssubfolder, fsname and
-    subtype, in upper or lower case. A
+  * Refuse the mount options askpassword, debug, nonempty, sfscfgfile,
+    sfsdebug, sfsdelayedinit, sfsmeta, sfsmaster, sfsport, sfssubfolder,
+    fsname and subtype, in upper or lower case. A
     storage that has one stays in the configuration and stays mounted, but
     is not mounted again until the option is removed.
   * Errors of a failed mount have the message of leil-mount, not its

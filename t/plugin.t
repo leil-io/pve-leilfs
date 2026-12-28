@@ -18,8 +18,10 @@ use lib "$FindBin::Bin/../src";
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use IO::Socket::INET;
-use POSIX ();
+use Digest::SHA ();
+use POSIX qw(WNOHANG);
 use Test::More;
+use Time::HiRes ();
 
 my $class;
 my $installed_plugin;
@@ -328,7 +330,8 @@ my %values = (
             'a=1, b=2', 'a=1 ,b=2', ' a=1 , b=2 ', 'cacheexpirationtime=12000 x=1',
             '-o cacheexpirationtime=12000 -o x=1', '-o a,b', "a\tb", 'a=b c', 'a -o b',
             # names that only contain a refused one
-            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x',
+            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
+            'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
         ],
         bad => [
             '', ' ', ',', 'a,,b', ',a', 'a,', 'a , , b', '-o', 'a -o', '-o -o a', '-o,a', '-x', '-oa',
@@ -338,6 +341,8 @@ my %values = (
             # refused options, whatever their case and wherever they are
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
+            'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
             'sfsmeta ro', 'a=1 subtype=b',
@@ -401,7 +406,7 @@ for my $key (sort keys %values) {
 
 # The refused option is named, in the case it was written in
 ok(!eval { $class->can('assert_valid_options')->('ro, NonEmpty'); 1 }, 'a refused option');
-like($@, qr/^lfsoptions 'ro, NonEmpty' is not valid: the mount option 'NonEmpty' is not allowed \(not allowed are askpassword, debug, fsname, nonempty, sfsdebug, sfsdelayedinit, sfsmaster, sfsmeta, sfsport, sfssubfolder, subtype, in upper or lower case\)$/,
+like($@, qr/^lfsoptions 'ro, NonEmpty' is not valid: the mount option 'NonEmpty' is not allowed \(not allowed are askpassword, debug, fsname, nonempty, sfscfgfile, sfsdebug, sfsdelayedinit, sfsmaster, sfsmeta, sfsport, sfssubfolder, subtype, in upper or lower case\)$/,
     'is named in the error, with the list of refused options');
 
 # Every form of the options gives the same clean list
@@ -656,6 +661,8 @@ like($@, qr/^lfsoptions 'sfspassword=\*\*\*,nonempty' is not valid: the mount op
     '... and the message hides the password');
 ok(!eval { PVE::Storage::Custom::LeilFSPlugin::parse_options('sfsmd5pass = 0123abcd, ro;'); 1 }, 'so does the message for an option that is not valid');
 unlike($@, qr/0123abcd/, '... for sfsmd5pass');
+ok(!eval { PVE::Storage::Custom::LeilFSPlugin::parse_options('XfsPassword=Secret.9 ro;'); 1 }, 'and for a password option under another prefix');
+unlike($@, qr/Secret/, '... which is masked too');
 
 # leil-mount does not finish in time: Proxmox VE names the whole command in
 # its error for that, the plugin does not
@@ -867,6 +874,26 @@ EOF
 }
 
 # Deactivation
+
+# unmounting waits for the lock that mounting holds
+{
+    my $lock = "$tmp/lock/pve-leilfs-" . Digest::SHA::sha1_hex("$tmp/mnt/two") . ".lock";
+    my $pid = fork() // die "fork: $!";
+    if (!$pid) {
+        PVE::Tools::lock_file($lock, 5, sub { sleep(2) });
+        POSIX::_exit(0);
+    }
+    select(undef, undef, undef, 0.5); # the child has the lock now
+    my $started = Time::HiRes::time();
+    my $mounted_before = $class->status('two', $scfg2, {}) ? 1 : 0;
+    ok(-e $lock, 'another process holds the lock of the mount point');
+    waitpid($pid, WNOHANG) == 0 or diag('the child was gone too early');
+    unlink($umount_log);
+    PVE::Storage::Custom::LeilFSPlugin::leilfs_unmount("$tmp/mnt/two");
+    cmp_ok(Time::HiRes::time() - $started, '>', 1, 'an unmount waits until it is free');
+    waitpid($pid, 0);
+    $class->activate_storage('two', $scfg2, {}) if $mounted_before;
+}
 
 unlink($umount_log);
 ok(eval { $class->deactivate_storage('two', $scfg2, {}); 1 }, 'deactivation') or diag($@);
