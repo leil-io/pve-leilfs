@@ -246,11 +246,41 @@ LeilFS then rewrites the data of every file below that folder.
 Check with `pve-leilfs status leil1` ("goal and trash time are set") and
 `leil getgoal /mnt/pve/leil1/dump`.
 
+<a id="quota"></a>
+**Quota.** A quota limits a folder with everything below it.
+
+> **Never set it on the mount point of a storage**, such as `/mnt/pve/leil-vm`.
+> If the storage has a subfolder, LeilFS 5.13.0 then limits the whole LeilFS
+> instead of the subfolder. Writes of everyone who uses it can fail with "Disk
+> quota exceeded", and `leil repquota -d /mnt/pve/leil-vm` does not show why.
+
+Mount the top folder of LeilFS somewhere else, and use the real path of the
+subfolder there. For a limit of 10 TiB on `/pve/vm`:
+
+    mkdir /mnt/leil-root
+    leil-mount -H <master> /mnt/leil-root
+    leil setquota -d 0 10995116277760 0 0 /mnt/leil-root/pve/vm
+    leil repquota -d /mnt/leil-root/pve/vm
+    umount /mnt/leil-root
+
+The four numbers are the soft and the hard limit in bytes, then the soft and
+the hard limit for the number of files; 0 means no limit. `leil repquota` must
+show the limit. If LeilFS does not let the node mount its top folder, do this
+on a machine that may, for example the master.
+
+On a node, `leil repquota -a /mnt/pve/leil-vm` lists the quota of the storage.
+If you set one on the mount point by mistake, take it back with the same path:
+`leil setquota -d 0 0 0 0 /mnt/pve/leil-vm`.
+
+With **Size from Quota** on, `pve-leilfs status leil1` shows the quota that the
+plugin found.
+
 <a id="mount-options"></a>
 **Mount options.** The Mount Options field takes the options of `leil-mount`,
 separated by commas, for example `sfswritecachesize=512,sfsioretries=60`. See
 `man leil-mount` for the list. Start without any and add options for a reason.
-A few options are refused, because the plugin sets them itself or cannot work
+Do not raise `sfsdirentrycacheto` for a storage with guest disks: another node
+would then see the result of a rollback later. A few options are refused, because the plugin sets them itself or cannot work
 with them; the README lists them.
 
 **Password.** If the export on the master has a password, enter it in the
