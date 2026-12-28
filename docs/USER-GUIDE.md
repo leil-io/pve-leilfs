@@ -7,8 +7,9 @@ This guide takes you from a Proxmox VE cluster and a LeilFS to guests that
 run from LeilFS, and through the tasks that come up afterwards. It is written
 for version 0.2.0 of `libpve-storage-custom-leilfs-perl`.
 
-For every setting and message in detail, see [README.md](../README.md). For
-what has been tested and what has not, see [TESTING.md](../TESTING.md).
+For every setting and message in detail, see `README.md`. For what has been
+tested and what has not, see `TESTING.md`. Both come with the package, in
+`/usr/share/doc/libpve-storage-custom-leilfs-perl/`.
 
 Contents:
 
@@ -177,9 +178,10 @@ separated by commas, for example `sfswritecachesize=512,sfsioretries=60`. See
 A few options are refused, because the plugin sets them itself or cannot work
 with them; the README lists them.
 
-A password for the master can be given as the option `sfspassword=<password>`.
-Know that it is then stored in the cluster configuration and visible in the
-process list of every node.
+A password for the master can be given as the option `sfspassword=<password>`,
+if it consists of letters, digits and `_ . : / @ % + -` only. Know that it is
+then stored in the cluster configuration and visible in the process list of
+every node.
 
 ## 7. Everyday tasks
 
