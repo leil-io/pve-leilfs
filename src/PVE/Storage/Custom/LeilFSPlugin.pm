@@ -95,12 +95,23 @@ my @PROTECTED_DIRS = qw(
 # the address or the type of the mount (which this plugin sets, and by which
 # it finds the mount again), allow mounting over a directory that is not
 # empty, keep leil-mount from going to the background, make it ask for a
-# password on a terminal that it does not have, or let it return before it
-# has reached the master.
+# password on a terminal that it does not have, let it return before it has
+# reached the master, or read more options, which nobody checked, from a file.
 my %REFUSED_OPTIONS = map { $_ => 1 } qw(
-    askpassword debug nonempty sfsdebug sfsdelayedinit sfsmeta sfsmaster sfsport sfssubfolder
-    fsname subtype
+    askpassword debug nonempty sfscfgfile sfsdebug sfsdelayedinit sfsmeta sfsmaster sfsport
+    sfssubfolder fsname subtype
 );
+
+# The options of the list that start with 'sfs' are refused under any other
+# prefix that ends in 'fs' too, should a client take them under one.
+my $REFUSED_PREFIXED_RE = qr/^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)\z/;
+
+sub option_is_refused {
+    my ($name) = @_;
+
+    $name = lc($name);
+    return $REFUSED_OPTIONS{$name} || $name =~ $REFUSED_PREFIXED_RE ? 1 : 0;
+}
 
 # Regular expressions for the settings, without anchors. The same expressions
 # are in www/leilfs-storage.js.
@@ -141,7 +152,8 @@ my sub printable {
 my sub mask_passwords {
     my ($text) = @_;
 
-    return $text =~ s/\b(sfspassword|sfsmd5pass)([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
+    # any option whose name ends like the two that leil-mount has for it
+    return $text =~ s/\b([a-z]*(?:password|md5pass))([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
 }
 
 # The same as printable() for the mount options, which can hold the password.
@@ -305,7 +317,7 @@ sub assert_valid_options {
             . "' is not valid: the mount option '$name' is not allowed (not allowed are "
             . join(', ', sort keys %REFUSED_OPTIONS)
             . ", in upper or lower case)\n"
-            if $REFUSED_OPTIONS{ lc($name) };
+            if option_is_refused($name);
     }
 
     return @options;
@@ -516,6 +528,13 @@ my sub wait_for_mount {
     return 0;
 }
 
+# One lock per mount point for everything that mounts or unmounts on it.
+my sub mount_lock_file {
+    my ($path) = @_;
+
+    return "$LOCK_DIR/pve-leilfs-" . Digest::SHA::sha1_hex($path) . ".lock";
+}
+
 # Mounts the storage unless it is mounted. The lock makes sure that two
 # processes of this node, for example pvestatd and an API worker, cannot both
 # find the path unmounted and both run leil-mount.
@@ -523,10 +542,9 @@ my sub leilfs_mount {
     my ($class, $storeid, $scfg) = @_;
 
     my $path = assert_valid_path($scfg->{path});
-    my $lockfile = "$LOCK_DIR/pve-leilfs-" . Digest::SHA::sha1_hex($path) . ".lock";
 
     PVE::Tools::lock_file(
-        $lockfile,
+        mount_lock_file($path),
         LOCK_TIMEOUT,
         sub {
             return if leilfs_is_mounted($path); # read again, now that we hold the lock
@@ -579,20 +597,32 @@ my sub leilfs_mount {
 }
 
 # Unmounts $path if a LeilFS mount is on it. Returns whether it was mounted.
+# Under the lock of the mount point, so that it cannot run into a mount that
+# another process is making there.
 sub leilfs_unmount {
     my ($path) = @_;
 
     assert_valid_path($path);
-    return 0 if !leilfs_is_mounted($path);
 
-    PVE::Tools::run_command(
-        [$UMOUNT, $path],
-        timeout => UMOUNT_TIMEOUT,
-        errmsg => "unable to unmount '$path'",
-        outfunc => sub { },
+    my $unmounted = 0;
+    PVE::Tools::lock_file(
+        mount_lock_file($path),
+        LOCK_TIMEOUT,
+        sub {
+            return if !leilfs_is_mounted($path);
+
+            PVE::Tools::run_command(
+                [$UMOUNT, $path],
+                timeout => UMOUNT_TIMEOUT,
+                errmsg => "unable to unmount '$path'",
+                outfunc => sub { },
+            );
+            $unmounted = 1;
+        },
     );
+    die $@ if $@;
 
-    return 1;
+    return $unmounted;
 }
 
 # Records of the mounts of this node

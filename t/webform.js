@@ -130,7 +130,8 @@ const values = {
             'a=1, b=2', 'a=1 ,b=2', ' a=1 , b=2 ', 'cacheexpirationtime=12000 x=1',
             '-o cacheexpirationtime=12000 -o x=1', '-o a,b', 'a\tb', 'a=b c', 'a -o b',
             // names that only contain a refused one
-            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x',
+            'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
+            'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
         ],
         bad: [
             ' ', ',', 'a,,b', ',a', 'a,', 'a , , b', '-o', 'a -o', '-o -o a', '-o,a', '-x', '-oa',
@@ -140,6 +141,8 @@ const values = {
         ],
         refused: [
             'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
+            'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',

@@ -141,6 +141,10 @@ names:
 | `debug`, `sfsdebug` | They keep `leil-mount` from going to the background. |
 | `sfsdelayedinit` | It lets `leil-mount` return before it has reached the master, so that a storage looks mounted while it cannot be used. |
 | `askpassword` | It makes `leil-mount` ask for a password on a terminal, which it does not have here. |
+| `sfscfgfile` | It makes `leil-mount` read more options from a file, which nobody checked and which could hold the options of this table. |
+
+The options of the table that start with `sfs` are also refused under any
+other prefix that ends in `fs`, should a client accept them under one.
 
 ## How it works
 
