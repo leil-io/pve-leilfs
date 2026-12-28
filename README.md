@@ -139,6 +139,8 @@ names:
 | `fsname`, `subtype` | They change how the mount shows up in the mount table, by which the plugin finds it again. |
 | `nonempty` | It allows mounting over a directory that is not empty. |
 | `debug`, `sfsdebug` | They keep `leil-mount` from going to the background. |
+| `sfsdelayedinit` | It lets `leil-mount` return before it has reached the master, so that a storage looks mounted while it cannot be used. |
+| `askpassword` | It makes `leil-mount` ask for a password on a terminal, which it does not have here. |
 
 ## How it works
 
@@ -233,6 +235,7 @@ time it writes the file.
 | `unable to mount storage '...': lfsmaster ...`, `lfssubfolder ...` or `lfsoptions ... is not valid` | The setting in `/etc/pve/storage.cfg` is not one the plugin accepts. Correct it. |
 | `storage '...' is not online` | The master does not accept connections on `lfsport` from this node. |
 | `unable to mount storage '...' on '...': leil-mount failed: ...` | `leil-mount` failed, its message follows. The command itself is not repeated, because a password can be among its options. |
+| `unable to mount storage '...' on '...': leil-mount did not finish within 20s` | `leil-mount` neither mounted nor gave up. Usually the master does not answer, or `leil-mount` stays in the foreground. |
 | `a file system of type '...' is mounted on '...', which is not a mount of leil-mount` | Something else is mounted on the mount point. If it is a LeilFS mount, see below. |
 | `the process of an earlier mount is still running (systemd unit 'pve-leilfs-....scope')` | The file system was unmounted, but its process did not exit within five seconds. Check `systemctl status` of the unit. If no guest uses the old mount anymore, stop the unit; the plugin then mounts again. |
 | `directory '...' does not exist or is unreachable` while `findmnt` shows the mount | The process that serves the mount is gone ("Transport endpoint is not connected"). Stop the guests that use it and run `umount <path>`. The plugin mounts the storage again. |
@@ -243,11 +246,6 @@ Useful commands: `pvesm status`, `findmnt <path>`,
 `journalctl -u pvestatd -u pvedaemon -u pve-leilfs-cleanup`.
 
 ## What the plugin assumes about leil-mount
-
-The plugin was written without `leil-mount` at hand. Leil Storage has
-confirmed that points 1 to 3 are what versions 0.1.1 and 0.1.2 rely on as
-well, and has supplied points 4 and 5. All of them are checked by the first
-steps of [TESTING.md](TESTING.md).
 
 1. `leil-mount` returns once the file system is mounted and leaves a process
    that serves it. If it stayed in the foreground, mounting would fail with a
@@ -320,14 +318,8 @@ Node.js and is skipped without it.
 
 ## Sources
 
-The plugin was written from the source code of Proxmox VE and from
-<https://pve.proxmox.com/wiki/Storage_Plugin_Development>. No existing plugin
-for LeilFS, MooseFS, LizardFS or a related file system was opened,
-searched for or copied, and neither was the source or documentation of
-`leil-mount`. What the plugin knows about `leil-mount` and about versions
-0.1.1 and 0.1.2 is what Leil Storage stated in the specification and in the
-review of this version: the command line above, the `sfsmount` fallback, the
-refused mount options, and the forms of settings that 0.1.x accepted.
+The plugin was written against the storage plugin interface of Proxmox VE, see
+<https://pve.proxmox.com/wiki/Storage_Plugin_Development>.
 
 ## License
 
