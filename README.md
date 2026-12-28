@@ -262,16 +262,31 @@ only when its trash time is over.
 
 Without it, the size and usage of the storage are those of the whole LeilFS,
 as `df` shows them, also when the storage is a subfolder. With it, the plugin
-asks `leil repquota -d` for the directory quota of the mounted folder, at most
-once a minute, and reports
+reads the quota of the mounted folder (`leil repquota -a`), at most once a
+minute, and reports
 
 - the hard limit of the quota as the size,
 - what the quota counts as used,
 - the rest as free, but no more than the whole file system has free.
 
-Set the quota on the folder with `leil setquota -d`. If the folder has no
-hard limit for its size, or the quota cannot be read, the size of the whole
-file system is reported, in the second case with a warning in the log.
+If the folder has no hard limit for its size, or the quota cannot be read, the
+size of the whole file system is reported, in the second case with a warning
+in the log.
+
+**Do not set the quota on the mount point of the storage.** If the storage has
+a subfolder, `leil setquota -d ... /mnt/pve/leil1` limits the whole LeilFS
+instead of the subfolder (LeilFS 5.13.0), and `leil repquota -d` on the mount
+point does not show it. Mount the top folder of LeilFS somewhere else and use
+the real path, here for 10 TiB on the subfolder `/pve`:
+
+    mkdir /mnt/leil-root
+    leil-mount -H <master> /mnt/leil-root
+    leil setquota -d 0 10995116277760 0 0 /mnt/leil-root/pve
+    leil repquota -d /mnt/leil-root/pve
+    umount /mnt/leil-root
+
+`leil setquota -d 0 0 0 0 <path>` removes a quota, also one that was set on
+the mount point by mistake, with the same path.
 
 ### Snapshots and clones of raw images
 
@@ -286,8 +301,8 @@ where it is written to afterwards. With `lfssnapshots`:
 - **Snapshot** of a raw image: such a copy next to the image, named
   `<image>.snap-<snapshot>`, for example
   `images/100/vm-100-disk-0.raw.snap-before_upgrade`.
-- **Rollback**: the image becomes a copy of the snapshot again
-  (`leil makesnapshot -o`). Other snapshots stay, also later ones.
+- **Rollback**: a new copy of the snapshot takes the place of the image. Other
+  snapshots stay, also later ones.
 - **Removing a snapshot** removes its file.
 - **Linked clone** of a template with raw disks: each disk of the clone is
   such a copy of the base image. The clone is a raw image and does not depend
@@ -304,14 +319,26 @@ Things to know:
 
 - Removing an image removes its snapshots. An image with snapshots cannot be
   given to another guest or be made a template.
+- LeilFS shares the data in pieces of 64 MiB. The first write to a piece after
+  a snapshot copies the whole piece, however small the write is. So the first
+  writes after a snapshot are slower, and a snapshot of an image with writes
+  all over it soon takes as much space as the image. In a test, 32 writes of
+  4 KiB, each to another piece, took 2 GiB. Remove snapshots that you do not
+  need anymore, and take one before a change rather than on a schedule.
+- Another node can see the image from before a rollback for up to a second,
+  because `leil-mount` remembers the contents of directories that long (mount
+  option `sfsdirentrycacheto`). Do not raise that value in `lfsoptions` for a
+  storage with guest disks. On the node of the rollback, the new contents are
+  there at once.
 - A snapshot counts its full size in listings and quotas of LeilFS, though it
   shares its data.
 - Removing a snapshot, rolling back and reading a snapshot keep working when
   the setting is switched off again. Taking snapshots and cloning this way do
   not.
 - qcow2 images are not affected: they keep the snapshots of Proxmox VE.
-- This has not run on a real LeilFS yet, see [TESTING.md](TESTING.md), test
-  20, before you rely on it.
+- This was tried with LeilFS 5.13.0 on one machine, not yet with guests on a
+  Proxmox VE cluster. See [TESTING.md](TESTING.md), test 20, before you rely
+  on it.
 
 ## How it works
 
@@ -494,7 +521,7 @@ time it writes the file.
 | `goal or trash time not set, new files get the ones of LeilFS - ...` | `leil setgoal` or `leil settrashtime` failed, the reason follows. Usual causes: the goal does not exist on the master, or the export does not allow it. |
 | `reporting the size of the whole file system instead of the quota - ...` | `leil repquota` failed or printed something the plugin does not understand, see [assumptions](#what-the-plugin-assumes-about-leilfs). |
 | `storage '...' has snapshots of raw images switched off (setting 'lfssnapshots')` | A snapshot of a raw image was asked for. Switch the setting on, or use qcow2. |
-| `leil makesnapshot failed: ...` | LeilFS could not make the copy for a snapshot, rollback or clone, its message follows. |
+| `leil makesnapshot failed: ...` | LeilFS could not make the copy for a snapshot, rollback or clone, its reason follows. |
 | `a file system of type '...' is mounted on '...', which is not a mount of leil-mount` | Something else is mounted on the mount point. If it is a LeilFS mount, see below. |
 | `the process of an earlier mount is still running (systemd unit 'pve-leilfs-....scope')` | The file system was unmounted, but its process did not exit within five seconds. Check `systemctl status` of the unit. If no guest uses the old mount anymore, stop the unit; the plugin then mounts again. |
 | `directory '...' does not exist or is unreachable` while `findmnt` shows the mount | The mount does not answer within two seconds. Usually the master is away or the network to it is: the storage comes back when they do. `pve-leilfs status` tells this apart from a mount whose process is gone. |
@@ -531,13 +558,15 @@ to G10 of [TESTING.md](TESTING.md) check them:
 8. `leil setgoal <goal> <directory>...` and
    `leil settrashtime <seconds> <directory>...` set what new files in these
    directories get, and leave files that exist alone.
-9. `leil repquota -n -d <directory>` prints a line of nine fields for the
-   quota of the directory, with plain numbers of bytes in the fourth (used)
-   and sixth (hard limit) field, and `#` in front of other lines.
+9. `leil repquota -n -a <mount point>` prints a line for each quota that the
+   mount can see. The one of the mounted folder starts with `Directory` and
+   the path of the mount point, with or without a `/` at the end. The numbers
+   after the path are plain bytes: used, soft limit, hard limit.
 10. `leil makesnapshot <file> <new file>` makes a copy that is complete and
     consistent at one moment, also of a file that is open, and fails if the
-    new file exists. With `-o` it replaces an existing file. The copy is
-    visible on the other nodes at once.
+    new file exists. It makes the copy past the mount, so a listing on the
+    same node can miss it for a moment. After `link()` or `rename()` through
+    the mount, the node knows the file at once.
 11. After the process of a mount died, access to the mount point fails with
     "Transport endpoint is not connected" (ENOTCONN), and while the master is
     away it blocks or fails with another error.
@@ -595,10 +624,11 @@ to G10 of [TESTING.md](TESTING.md) check them:
 
 **State of version 0.3.0:** its automated tests pass on the storage API
 versions 12 to 17. The tests on a real Proxmox VE cluster with a real LeilFS,
-[TESTING.md](TESTING.md), have not been run yet, and what is new in 0.3 rests
-on [assumptions about LeilFS](#what-the-plugin-assumes-about-leilfs) that
-nobody has checked. Until the gates of TESTING.md have passed, treat the
-package as a preview, and `lfssnapshots` as experimental.
+[TESTING.md](TESTING.md), have not been run yet. What is new in 0.3 rests on
+[assumptions about LeilFS](#what-the-plugin-assumes-about-leilfs), which were
+checked with LeilFS 5.13.0 on one machine without Proxmox VE. Until the gates
+and tests of TESTING.md have passed on a cluster, treat the package as a
+preview, and `lfssnapshots` as experimental.
 
 Releases are built on Debian 13 (trixie) with `make deb`. Every file carries
 an SPDX license line and the copyright line of Leil Storage OÜ; keep both in

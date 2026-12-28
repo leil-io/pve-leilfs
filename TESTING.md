@@ -10,11 +10,12 @@
 | `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `leil`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
 | `t/cluster/gates.sh`, G1 to G3 | passed once with LeilFS 5.13.0, on a single Linux machine without Proxmox VE. **Open on a node** |
+| G5 to G10, and the plugin's own mounting, goals, quota, snapshots, rollback and clones | passed once with LeilFS 5.13.0, on the same kind of machine: one Linux machine without Proxmox VE, with the plugin called directly and `qemu-io` or `fio` in place of a guest. Not checked there: G6 on a client before 5.10.0, G9 with a second node. **Open on a node** |
 | `t/cluster/smoke.sh` | **never run on a node**, only with stand-ins for the commands of Proxmox VE |
 | Package build, install, trigger, removal with dpkg and a dummy pve-manager | once, by hand, during development |
 | **Everything below: a Proxmox VE host, a real `leil-mount`, a real LeilFS** | **open** |
 
-The plugin itself has not run on Proxmox VE or mounted a LeilFS yet. Do not
+The plugin itself has not run on Proxmox VE yet. Do not
 release before the gates and tests below have passed.
 
 What is new in 0.3 has its own gates, G5 to G10, and its own tests, 17 to 22.
@@ -83,8 +84,8 @@ are not affected. Run them by hand on one node, on a scratch mount
 | G5 | `password` | With an export that needs a password: `printf 'sfspassword=%s\n' '<password>' > /root/g5.cfg; chmod 600 /root/g5.cfg`, then `leil-mount -H <master> -P 9421 -S /pve -c /root/g5.cfg /mnt/g5`. Then `ps -ef \| grep [l]eil-mount`. Repeat with a wrong password in the file, and with a password that has each of `= ! ? * $ & ( ) [ ] { } < > \| ; : / @ % + - _ . ^ ~`. | Mounts with the right password and not with the wrong one. The options on the command line (`-H`, `-P`, `-S`) still apply. The process list shows the name of the file and not the password. Every character of the list works. If one does not, it has to leave the set that the plugin accepts. |
 | G6 | `lfsgoal`, `lfstrashtime`, `lfsquota`, `lfssnapshots` | `ls -l /usr/bin/leil /usr/local/bin/leil`, on a current client and on one before 5.10.0. | On the current client, the tool is at one of the two paths. Note where it is on the older client and what it is called there: the plugin only looks for `leil`, so with another name these four settings need a current client, or the name has to be added to `@LEIL_TOOL_PATHS`. |
 | G7 | `lfsgoal`, `lfstrashtime` | In a scratch folder with a file `old`: `leil setgoal ec_4_2 <folder>`, `leil settrashtime 3600 <folder>`, then create a file `new` and a folder `sub` with a file in it. `leil getgoal` and `leil gettrashtime` on all of them. Also: both commands with two folders at once, and `leil setgoal no_such_goal <folder>; echo $?`. | `new`, `sub` and the file in it have the goal and the trash time, `old` has what it had. Two folders at once work. An unknown goal gives an error message and a status that is not 0. |
-| G8 | `lfsquota` | `leil setquota -d 0 10737418240 0 0 /mnt/g5/<folder>`, write 1 GiB into the folder, then `leil repquota -n -d /mnt/g5/<folder>`. Also on a folder without a quota, and as a user other than root. | One line of nine fields, separated by spaces: a type, an ID, two characters `+` or `-`, then plain numbers of bytes for used, soft limit and hard limit (here about `1073741824 0 10737418240`), then three numbers of inodes. Other lines start with `#`. Paste the exact output into the result: the plugin reads fields 4 and 6. Note what a folder without a quota prints. |
-| G9 | `lfssnapshots` | In a VM with a disk on LeilFS: `fio --name=t --filename=/dev/sdb --rw=randwrite --bs=4k --verify=crc32c --verify_backlog=1000 --time_based --runtime=120`. While it runs, on the node: `leil makesnapshot <image> <image>.copy`, three times with different names, and time it. Then `cmp` two of the copies, stop the VM, attach a copy as its disk and run `fio --verify_only` with the same job. On another node: `ls -l` of the copies right after they were made. Then `leil makesnapshot <image> <image>.copy` again, and with `-o`. | Each copy takes about a second or less whatever the size of the image, and has its size. The copies differ (the image was being written). `fio` reads a copy made under load without a verification error once the VM is stopped and reads from it. This shows that a copy is consistent at one moment. The other node sees a copy at once. Without `-o`, an existing target is an error with a status that is not 0. With `-o`, it is replaced. |
+| G8 | `lfsquota` | Mount the top folder of LeilFS at `/mnt/g8` and `/pve` at `/mnt/g5` (`-S /pve`). `leil setquota -d 0 10737418240 0 0 /mnt/g8/pve`, and other limits on a folder inside `/pve` and on one outside. Write 1 GiB into `/mnt/g5`, then `leil repquota -n -a /mnt/g5`. Also without a quota on `/pve`, and with a quota on the top folder and `leil repquota -n -a /mnt/g8`. **Never `leil setquota -d` on `/mnt/g5`: that limits the whole LeilFS.** | A line that starts with `Directory /mnt/g5/`, then two characters `+` or `-`, then plain numbers of bytes for used, soft limit and hard limit (here about `1073741824 0 10737418240`), then three numbers of inodes. The other folder and the users have lines of their own, the header starts with `#`. Without a quota on `/pve` there is no line for `/mnt/g5/`. For the top folder the path is `/mnt/g8`, without the `/`. |
+| G9 | `lfssnapshots` | In a VM with a disk on LeilFS: `fio --name=t --filename=/dev/sdb --rw=randwrite --bs=4k --verify=crc32c --verify_backlog=1000 --time_based --runtime=120`. While it runs, on the node: `leil makesnapshot <image> <image>.copy`, three times with different names, and time it. Then `cmp` two of the copies, stop the VM, attach a copy as its disk and run `fio --verify_only` with the same job. On another node: `ls -l` of the copies right after they were made. Then `leil makesnapshot <image> <image>.copy` again. On the same node: `ls` the folder, make a copy, `ls` again at once; then `ls`, make a copy, `mv` it to another name, `ls` at once. | Each copy takes about a second or less whatever the size of the image, and has its size. The copies differ (the image was being written). `fio` reads a copy made under load without a verification error once the VM is stopped and reads from it. This shows that a copy is consistent at one moment. The other node sees a copy within about a second. An existing target is an error with a status that is not 0, and the reason is printed. After the `mv`, the listing is right at once. Without it, the copy may be missing for up to a second: this is why the plugin gives each copy a temporary name first. |
 | G10 | recovery | On a scratch mount: `kill -9` the process of `leil-mount`, then `stat /mnt/g5; echo $?` and `python3 -c 'import os; os.stat("/mnt/g5")'`. Mount again elsewhere, block the master with a firewall rule, and `stat` again, with `time`. | After the kill: "Transport endpoint is not connected" (`ENOTCONN`, error 107), at once and every time. With the master blocked: `stat` waits or fails with another error, never with that one. The plugin replaces a mount on the first and leaves it alone on the second. |
 
 ## Tests
@@ -544,7 +545,8 @@ Needs G6, G7 and G8.
    not set, new files get the ones of LeilFS - leil setgoal failed: ...", and
    `pve-leilfs status` says "not set by this node yet". Set a goal that
    exists: within about a minute the warning is gone from the status.
-5. `pvesm set leil1 --lfsquota 1`, with the quota of G8 on `/pve`:
+5. `pvesm set leil1 --lfsquota 1`, with the quotas of G8 (set from a mount of
+   the top folder, never on `/mnt/pve/leil1`):
    `pvesm status` and the web interface show 10 GiB as the size of `leil1`
    and the usage of the folder, on all nodes. Remove the quota on LeilFS:
    within about a minute the size is that of the whole file system again,
@@ -602,9 +604,20 @@ it is needed. Do not skip the verification steps.
     (snapshot on node1, migrate, rollback on node2), `qm rescan`: no
     `.snap-` file is taken for a disk.
 11. Usage: note `leil dirinfo` of `images/9001` and the quota before and
-    after a snapshot of a 32 GiB disk, and after writing 1 GiB to the disk.
-    Record what a snapshot costs in the listing, in the quota and on the
-    chunkservers, for the user guide.
+    after a snapshot of a 32 GiB disk, and after writing 1 GiB to the disk,
+    once in one piece and once as blocks of 4 KiB all over it. Record what a
+    snapshot costs in the listing, in the quota and on the chunkservers, and
+    how much slower the first writes after it are, for the user guide.
+12. Clones and rollbacks right after one another: a linked clone of a template
+    with two raw disks, ten times in a loop: all succeed, with the disks
+    `disk-0` and `disk-1`. Rollback and start of a VM in one line
+    (`qm rollback 9001 s1 && qm start 9001`), ten times, each time after a
+    change in the guest: the guest always has the data of `s1`, and still has
+    what it wrote after the start when it is stopped and started again. The
+    same with the rollback on node1 and the start on node2, at once and two
+    seconds later: note whether node2 can still get the old contents.
+13. Snapshot of a stopped VM and, in the same line, removal of the VM: no
+    `.snap-` or `.copy-` file stays in `images/<ID>`.
 
 ### 21. Version 0.3: recovery
 

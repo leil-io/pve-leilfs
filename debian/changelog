@@ -18,7 +18,8 @@ libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
     as the size of the storage.
   * New setting "lfssnapshots": snapshots and linked clones of raw images,
     made as copies that share their data on LeilFS (leil makesnapshot).
-    Not yet tested on a real LeilFS, see TESTING.md.
+    Tried with LeilFS 5.13.0 on one machine, not yet on a Proxmox VE
+    cluster, see TESTING.md.
   * New command "pve-leilfs status", which reports the state of the LeilFS
     storages of a node and changes nothing.
   * Accept the content type "import" and the settings format, preallocation,

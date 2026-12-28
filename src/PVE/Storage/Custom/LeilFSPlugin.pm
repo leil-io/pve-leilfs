@@ -624,7 +624,11 @@ my sub run_leil {
     if (my $err = $@) {
         # as for leil-mount, without the command line
         die "leil $args[0] did not finish within ${timeout}s\n" if $err =~ m/got timeout/;
-        die $err =~ s/^command '.*' failed: /leil $args[0] failed: /sr;
+        $err =~ s/^command '.*' failed: /leil $args[0] failed: /s;
+        # makesnapshot prints why it failed among its other output, not as an error
+        my ($reason) = map { m/\breturned error status \d+: (.*\S)/ ? $1 : () } @lines;
+        $err =~ s/\s*\z/' - ' . printable($reason) . "\n"/e if defined($reason);
+        die $err;
     }
 
     return @lines;
@@ -1465,12 +1469,18 @@ my $quota_cache = {};
     my $quota = PVE::Storage::Custom::LeilFSPlugin::directory_quota($path);
 
 Returns the directory quota of C<$path> as a hash with C<used> and C<hard>,
-both in bytes, or undef if the directory has no quota. Asks C<leil repquota>,
-at most once in C<$QUOTA_CACHE_TIME> seconds. Dies if the tool is missing,
-fails, or prints something else than leil-repquota(1) describes:
+both in bytes, or undef if the directory has no quota. C<$path> has to be the
+mount point. Asks C<leil repquota>, at most once in C<$QUOTA_CACHE_TIME>
+seconds. Dies if the tool is missing, fails, or prints something else than
+leil-repquota(1) describes:
 
     <type> <ID> <+ or - for bytes, + or - for inodes> <used bytes> <soft
     limit> <hard limit> <used inodes> <soft limit> <hard limit>
+
+This lists all quotas and picks the one of the mount point (type 'Directory',
+its path as ID). C<leil repquota -d> on the mount point is no way to get it:
+if a subfolder is mounted, LeilFS (5.13.0) answers for the root of the whole
+file system.
 
 =cut
 
@@ -1485,21 +1495,25 @@ sub directory_quota {
     }
 
     my $quota = eval {
-        my @lines = grep { m/\S/ && !m/^\s*#/ } run_leil(
+        my @lines = run_leil(
             'to read the quota of the storage (lfsquota)',
-            QUOTA_TIMEOUT, 'repquota', '-n', '-d', $path,
+            QUOTA_TIMEOUT, 'repquota', '-n', '-a', $path,
         );
+
+        # The tool prints the path without symbolic links, with a '/' at the
+        # end if a subfolder is mounted.
+        my $parent = Cwd::realpath(File::Basename::dirname($path)) // '';
+        my $real = ($parent eq '/' ? '' : $parent) . '/' . File::Basename::basename($path);
 
         my $found;
         for my $line (@lines) {
+            next if $line !~ m{^\s*Directory\s+(?:\Q$path\E|\Q$real\E)/?\s+(\S.*?)\s*\z};
             # a limit that is not set can be 0 or '-'
-            next
-                if $line !~ m/^\s*\S+\s+\S+\s+[+-]{2}\s+(\d+)\s+(?:\d+|-)\s+(\d+|-)\s+\d+\s+(?:\d+|-)\s+(?:\d+|-)\s*$/;
+            die "the output of 'leil repquota' was not understood: '" . printable($line) . "'\n"
+                if $1 !~ m/^[+-]{2}\s+(\d+)\s+(?:\d+|-)\s+(\d+|-)\s+\d+\s+(?:\d+|-)\s+(?:\d+|-)\z/;
             $found = { used => $1 + 0, hard => $2 eq '-' ? 0 : $2 + 0 };
             last;
         }
-        die "the output of 'leil repquota' was not understood: '" . printable($lines[0]) . "'\n"
-            if !$found && @lines;
 
         $found && $found->{hard} > 0 ? $found : undef;
     };
@@ -2029,6 +2043,9 @@ sub get_import_metadata {
 #   images/100/vm-100-disk-0.raw              the image
 #   images/100/vm-100-disk-0.raw.snap-<name>  its snapshot <name>
 #
+# LeilFS shares the data in pieces of 64 MiB: the first write to a piece after
+# a snapshot copies all of it, however small the write is.
+#
 # and a linked clone of a raw base image is such a copy, too, where Proxmox VE
 # would make a qcow2 image on top of the base image.
 #
@@ -2071,6 +2088,51 @@ my sub snapshots_of {
     closedir($dh);
 
     return @snapshots;
+}
+
+# Removes the copies of or for the raw image in the file $path that were not
+# put in place because the node or the task was stopped, see copy_file().
+my sub remove_unfinished_copies {
+    my ($path) = @_;
+
+    my ($name, $dir) = (File::Basename::basename($path), File::Basename::dirname($path));
+    opendir(my $dh, $dir) or return;
+    my $copy_re = qr/\Q$name\E(?:\.snap-$SNAPSHOT_NAME_RE)?\.copy-[0-9]+-[0-9]+/;
+    my @copies = map { m/^($copy_re)\z/ ? $1 : () } readdir($dh);
+    closedir($dh);
+
+    unlink("$dir/$_") for @copies;
+
+    return;
+}
+
+# Makes the file $target a copy of the file $source that shares its data. It
+# is an error if $target exists, unless $replace is set.
+#
+# 'leil makesnapshot' makes its file on the master, past the mount of this
+# node, and the mount remembers for a moment what was in the directory before
+# (mount option sfsdirentrycacheto, one second by default). In that moment, a
+# new file would be missing in listings, and a replaced one would still open as
+# the old file: a guest started then would run on the contents from before the
+# rollback, and lose all it writes. So the copy gets a name of its own first,
+# and is then put in place through the mount, which knows of it from then on.
+my sub copy_file {
+    my ($source, $target, $replace) = @_;
+
+    my $copy = "$target.copy-$$-" . int(Time::HiRes::time() * 1000);
+    eval {
+        run_leil($SNAPSHOT_PURPOSE, TOOL_TIMEOUT, 'makesnapshot', $source, $copy);
+        if ($replace) {
+            rename($copy, $target) or die "unable to replace '$target' - $!\n";
+        } else {
+            link($copy, $target) or die "unable to create '$target' - $!\n";
+        }
+    };
+    my $err = $@;
+    unlink($copy); # after rename() there is none
+    die $err if $err;
+
+    return;
 }
 
 sub filesystem_path {
@@ -2128,7 +2190,8 @@ sub volume_snapshot {
 
     die "snapshot '$snap' of '$storeid:$volname' exists already\n" if -e $file || -l $file;
 
-    run_leil($SNAPSHOT_PURPOSE, TOOL_TIMEOUT, 'makesnapshot', $path, $file);
+    remove_unfinished_copies($path);
+    copy_file($path, $file);
 
     return undef;
 }
@@ -2157,7 +2220,8 @@ sub volume_snapshot_rollback {
 
     die "snapshot '$snap' of '$storeid:$volname' does not exist\n" if !-f $file;
 
-    run_leil($SNAPSHOT_PURPOSE, TOOL_TIMEOUT, 'makesnapshot', '-o', $file, $path);
+    remove_unfinished_copies($path);
+    copy_file($file, $path, 1);
 
     return undef;
 }
@@ -2174,6 +2238,26 @@ sub volume_snapshot_delete {
         or die "unable to remove snapshot '$snap' of '$storeid:$volname' - $!\n";
 
     return undef;
+}
+
+# As the base plugin, but sure that the name is free. A listing of the
+# directory can be a moment old (mount option sfsdirentrycacheto), and miss an
+# image that another node has just made. Asking for one name is always answered
+# by the master.
+sub find_free_diskname {
+    my ($class, $storeid, $scfg, $vmid, $fmt, $add_fmt_suffix) = @_;
+
+    my @taken = map { $_->{volid} } $class->list_images($storeid, $scfg, $vmid)->@*;
+    my $imagedir = $class->get_subdir($scfg, 'images') . "/$vmid";
+
+    # ends at the latest when the base plugin runs out of names and dies
+    while (1) {
+        my $name = PVE::Storage::Plugin::get_next_vm_diskname(
+            \@taken, $storeid, $vmid, $fmt, $scfg, $add_fmt_suffix,
+        );
+        return $name if !lstat("$imagedir/$name");
+        push @taken, "$storeid:$vmid/$name";
+    }
 }
 
 sub clone_image {
@@ -2200,7 +2284,7 @@ sub clone_image {
     my $source = $class->SUPER::filesystem_path($scfg, $volname);
     my $target = $class->SUPER::filesystem_path($scfg, $newvol);
 
-    run_leil($SNAPSHOT_PURPOSE, TOOL_TIMEOUT, 'makesnapshot', $source, $target);
+    copy_file($source, $target);
 
     # a base image is read-only, its clone must not be
     if (!chmod(0640, $target)) {
@@ -2222,6 +2306,8 @@ sub free_image {
         $path = $class->SUPER::filesystem_path($scfg, $volname);
         @snapshots = snapshots_of($path);
     }
+
+    remove_unfinished_copies($path) if defined($path);
 
     my $result = $class->SUPER::free_image($storeid, $scfg, $volname, $is_base, $format);
 

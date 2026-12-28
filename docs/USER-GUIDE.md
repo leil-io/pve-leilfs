@@ -15,9 +15,10 @@ tested and what has not, see `TESTING.md`. Both come with the package, in
 yet been run on a real cluster by Leil Storage. Where this guide says what
 happens, it says what the software is built to do. The parts that are new in
 0.3 (password, goals, quota, snapshots of raw images, recovery) rest on
-assumptions about LeilFS that are listed in the README and still have to be
-confirmed. Snapshots of raw images in particular: try them on guests you can
-afford to lose before you rely on them.
+assumptions about LeilFS that are listed in the README. They were checked with
+LeilFS 5.13.0 on one test machine, not yet on a cluster. Snapshots of raw
+images in particular: try them on guests you can afford to lose before you
+rely on them.
 
 Contents:
 
@@ -175,16 +176,22 @@ next to the disk, `vm-100-disk-0.raw.snap-<name>`. You use it like any
 snapshot of Proxmox VE: Snapshots tab of the guest, **Take Snapshot**,
 **Rollback**, **Remove**.
 
-Three things differ from qcow2 snapshots:
+Four things differ from qcow2 snapshots:
 
 - You can roll back to an older snapshot and keep the later ones.
 - A linked clone does not depend on its template. You can remove the template.
+- What changes is kept in pieces of 64 MiB. The first write to a piece after
+  the snapshot copies all of it, even if the write is small. A guest that
+  writes all over its disk, such as a busy database, is slower for a while,
+  and its snapshot can soon take as much space as the disk. Take a snapshot
+  before a change and remove it afterwards, rather than keeping many.
 - LeilFS counts a snapshot with its full size in listings and quotas, though
   it shares its data with the disk.
 
-This is new in 0.3 and not yet confirmed on a real LeilFS. Until Leil Storage
-has released it as tested, use it where a broken snapshot would cost you
-little, and keep backups as you would anyway.
+This is new in 0.3. It was tried with LeilFS 5.13.0 on one test machine, not
+yet with guests on a Proxmox VE cluster. Until Leil Storage has released it as
+tested, use it where a broken snapshot would cost you little, and keep backups
+as you would anyway.
 
 **Cache mode.** Leave the disk's cache setting at its default first. If a VM
 does not start, or its disk is slow, with the default, try "Write back" and
@@ -223,7 +230,7 @@ files take goal and trash time over from the folder they are created in.
 |---|---|---|
 | Goal (copies or erasure coding) | Setting **Goal** of the storage: `pvesm set leil1 --lfsgoal default=2,backup=ec_4_2` | A different protection scheme for backups than for running disks, in one storage. |
 | Trash time | Setting **Trash Time**: `pvesm set leil1 --lfstrashtime 86400` | LeilFS keeps deleted files for this time. Until it is over, a removed disk still uses space. |
-| Quota | On LeilFS: `leil setquota -d <soft> <hard> <soft inodes> <hard inodes> /mnt/pve/leil1`. Then **Size from Quota**: `pvesm set leil1 --lfsquota 1` | A limit for this cluster. With the setting, Proxmox VE shows the quota as the size of the storage, so "80 % full" means 80 % of what this cluster may use. |
+| Quota | On LeilFS, not with a command on `/mnt/pve/leil1`, see [Quota](#quota). Then **Size from Quota**: `pvesm set leil1 --lfsquota 1` | A limit for this cluster. With the setting, Proxmox VE shows the quota as the size of the storage, so "80 % full" means 80 % of what this cluster may use. |
 
 The goals have to exist on the master, and its export has to allow them for
 your nodes. Names of goals are whatever your LeilFS defines; `2` and `ec_4_2`
@@ -371,7 +378,7 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options. The node keeps its mount with the earlier ones. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
 | Editing a storage is refused with `the mount option 'sfspassword' is not accepted` | The storage has the password of the master among its mount options, from an earlier version. | Enter the password in the field Password and remove it from Mount Options, both before you save. On the command line: `pvesm set leil1 --password --lfsoptions <the other options>`. |
 | Log says `goal or trash time not set, new files get the ones of LeilFS` | LeilFS refused the goal or the trash time. The storage works, with the protection LeilFS gives by default. | The message ends with the reason. Usually the goal does not exist on the master, or the export does not allow it. Correct the goal; the node tries again within a minute. |
-| The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. Set the quota with `leil setquota -d`. |
+| The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. How to set one: [Quota](#quota). |
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |
 | Log says `the LeilFS tool 'leil' is not installed on node ...` | A setting of the storage needs the `leil` tool of the LeilFS client. | Install a current LeilFS client on that node. |
 | Log says `the process of an earlier mount is still running` | The storage was unmounted, but its process did not exit. | If no guest uses the old mount anymore: `systemctl stop '<the unit named in the message>'`. |

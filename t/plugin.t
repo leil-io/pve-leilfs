@@ -1044,7 +1044,10 @@ case "\$1" in
         shift
         overwrite=0
         if [ "\$1" = "-o" ]; then overwrite=1; shift; fi
-        if [ -e "\$2" ] && [ \$overwrite = 0 ]; then echo "\$2: EEXIST (File exists)" >&2; exit 1; fi
+        if [ -e "\$2" ] && [ \$overwrite = 0 ] || [ -e $tmp/leil-refuses ]; then
+            printf 'Creating snapshot: %s -> %s ...\\nSnapshot %s -> %s:\\n returned error status 5: File exists\\n' "\$1" "\$2" "\$1" "\$2"
+            exit 255
+        fi
         cp -p "\$1" "\$2.tmp" && mv "\$2.tmp" "\$2"
         ;;
     repquota)
@@ -1353,14 +1356,17 @@ $class->activate_storage('quota', $quota, {});
 my @df = $class->status('quota', { $quota->%*, lfsquota => 0 }, {});
 is_deeply(leil_calls(), [], 'without lfsquota, the quota is not asked for');
 
-write_file("$tmp/quota-output", <<'EOF');
-# User/Group ID/Inode; Bytes: current usage, soft limit, hard limit; Inodes: current usage, soft limit, hard limit;
-Directory 4711 -- 1073741824 0 10737418240 12 0 0
+write_file("$tmp/quota-output", <<"EOF");
+# User/Group ID/Directory; Bytes: current usage, soft limit, hard limit; Inodes: current usage, soft limit, hard limit;
+User        1000 --                    0                    0           4444444444                    0                    0                    0 
+Directory $tmp/mnt/quota/images -- 5 0 4096 1 0 0
+Directory $tmp/mnt/quota-2/ -- 6 0 8192 1 0 0
+Directory $tmp/mnt/quota/ -- 1073741824 0 10737418240 12 0 0
 EOF
 my @quota_status = $class->status('quota', $quota, {});
-is_deeply(leil_calls(), ["repquota -n -d $tmp/mnt/quota"], 'with lfsquota, leil repquota is asked for the mount point');
+is_deeply(leil_calls(), ["repquota -n -a $tmp/mnt/quota"], 'with lfsquota, leil repquota is asked for the quotas');
 my $ten_gib = 10 * 1024 * 1024 * 1024;
-is($quota_status[0], $ten_gib, 'the size is the hard limit of the quota');
+is($quota_status[0], $ten_gib, 'the size is the hard limit of the quota of the mounted folder, not of another one');
 is($quota_status[2], 1024 * 1024 * 1024, 'used is what the quota counts');
 my $gib = 1024 * 1024 * 1024;
 ok($quota_status[1] > 0 && $quota_status[1] <= 9 * $gib, 'free is the rest of the quota at most');
@@ -1372,39 +1378,50 @@ is_deeply(leil_calls(), [], 'the quota is remembered for a while');
     no warnings 'once';
     local $PVE::Storage::Custom::LeilFSPlugin::QUOTA_CACHE_TIME = 0;
 
-    write_file("$tmp/quota-output", "Directory 4711 +- 21474836480 0 10737418240 12 0 0\n");
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota +- 21474836480 0 10737418240 12 0 0\n");
     @quota_status = $class->status('quota', $quota, {});
     is_deeply([@quota_status[0 .. 2]], [$ten_gib, 0, $ten_gib], 'a folder over its quota is full');
 
     my $pib = 1024 * 1024 * $gib;
-    write_file("$tmp/quota-output", "Directory 4711 -- 0 0 $pib 0 0 0\n");
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota -- 0 0 $pib 0 0 0\n");
     @quota_status = $class->status('quota', $quota, {});
     is($quota_status[0], $pib, 'a quota larger than the file system is still the size');
     ok($quota_status[1] < $pib && abs($quota_status[1] - $df[1]) < $gib, '... but no more is free than the file system has free');
 
-    write_file("$tmp/quota-output", "Directory 4711 -- 1073741824 0 0 12 0 0\n");
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota -- 1073741824 0 0 12 0 0\n");
     $warning = warnings_of(sub { @quota_status = $class->status('quota', $quota, {}) });
     is($quota_status[0], $df[0], 'without a hard limit, the size is the one of the file system');
     is($warning, '', '... which is no reason for a warning');
 
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota/images -- 5 0 4096 1 0 0\nDirectory $tmp/mnt -- 5 0 4096 1 0 0\nUser 1000 -- 5 0 4096 1 0 0\n");
+    $warning = warnings_of(sub { @quota_status = $class->status('quota', $quota, {}) });
+    is_deeply([$quota_status[0], $warning], [$df[0], ''], 'so it is if only other folders and users have a quota');
+
     unlink("$tmp/quota-output");
     $warning = warnings_of(sub { @quota_status = $class->status('quota', $quota, {}) });
-    is_deeply([$quota_status[0], $warning], [$df[0], ''], 'so it is if the tool prints nothing');
+    is_deeply([$quota_status[0], $warning], [$df[0], ''], '... and if the tool prints nothing');
 
-    write_file("$tmp/quota-output", "Directory 4711 -- 1073741824 - 10737418240 12 - -\n");
+    # the tool prints the path without symbolic links
+    make_path("$tmp/real-mnt/linked");
+    symlink("$tmp/real-mnt", "$tmp/link-mnt");
+    write_file("$tmp/quota-output", "Directory $tmp/real-mnt/linked/ -- 1024 0 4096 12 0 0\n");
+    is_deeply(PVE::Storage::Custom::LeilFSPlugin::directory_quota("$tmp/link-mnt/linked"), { used => 1024, hard => 4096 },
+        'a mount point below a symbolic link is found, too');
+
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota -- 1073741824 - 10737418240 12 - -\n");
     @quota_status = $class->status('quota', $quota, {});
     is($quota_status[0], $ten_gib, "limits that are not set can be '-'");
-    write_file("$tmp/quota-output", "Directory 4711 -- 1073741824 - - 12 - -\n");
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota -- 1073741824 - - 12 - -\n");
     $warning = warnings_of(sub { @quota_status = $class->status('quota', $quota, {}) });
     is_deeply([$quota_status[0], $warning], [$df[0], ''], "... and '-' as hard limit is no quota");
 
-    write_file("$tmp/quota-output", "Directory 4711 -- 1.0GiB 0 10GiB 12 0 0\n");
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/quota -- 1.0GiB 0 10GiB 12 0 0\n");
     $warning = warnings_of(sub {
         @quota_status = $class->status('quota', $quota, {});
         $class->status('quota', $quota, {});
     });
     is($quota_status[0], $df[0], 'output that is not understood is not used');
-    is($warning, "storage 'quota': reporting the size of the whole file system instead of the quota - the output of 'leil repquota' was not understood: 'Directory 4711 -- 1.0GiB 0 10GiB 12 0 0'\n",
+    is($warning, "storage 'quota': reporting the size of the whole file system instead of the quota - the output of 'leil repquota' was not understood: 'Directory $tmp/mnt/quota -- 1.0GiB 0 10GiB 12 0 0'\n",
         '... and reported once');
 
     write_file("$tmp/leil-fails", '');
@@ -1682,7 +1699,11 @@ is($@, "storage 'snap' has snapshots of raw images switched off (setting 'lfssna
 is_deeply(leil_calls(), [], '... and without running the tool');
 
 ok(eval { $class->volume_snapshot($snap, 'snap', $raw, 'one'); 1 }, 'a snapshot of a raw image') or diag($@);
-is_deeply(leil_calls(), ["makesnapshot $snap_dir/$raw $snap_dir/$raw.snap-one"], 'is made with leil makesnapshot, next to the image');
+my $tool_copies = sub { return [map { s/\.copy-[0-9]+-[0-9]+$/.copy-X/r } leil_calls()->@*] };
+is_deeply($tool_copies->(), ["makesnapshot $snap_dir/$raw $snap_dir/$raw.snap-one.copy-X"], 'is made with leil makesnapshot, next to the image');
+is_deeply([sort map { s/^.*\///r } glob("$snap_dir/100/*")], ['vm-100-disk-0.raw', 'vm-100-disk-0.raw.snap-one', 'vm-100-disk-1.qcow2'],
+    '... under a name of its own first, of which nothing is left');
+is((stat("$snap_dir/$raw.snap-one"))[3], 1, 'the snapshot has one name only');
 is_deeply([read_lines("$snap_dir/$raw.snap-one")], ['first'], 'it has the contents of the image');
 is($class->filesystem_path($snap, $raw, 'one'), "$snap_dir/$raw.snap-one", 'filesystem_path() of the snapshot is that file');
 is($class->filesystem_path($snap, $raw), "$snap_dir/$raw", 'filesystem_path() of the image is unchanged');
@@ -1710,12 +1731,35 @@ ok($class->volume_rollback_is_possible($snap, 'snap', $raw, 'one', []), 'rollbac
 ok(!eval { $class->volume_rollback_is_possible($snap, 'snap', $raw, 'none', []); 1 }, 'not to one that does not exist');
 is($@, "can't rollback, snapshot 'none' does not exist on 'snap:$raw'\n", '... which is said');
 ok(eval { $class->volume_snapshot_rollback($snap, 'snap', $raw, 'one'); 1 }, 'rollback') or diag($@);
-is_deeply(leil_calls(), ["makesnapshot -o $snap_dir/$raw.snap-one $snap_dir/$raw"], 'copies the snapshot over the image');
+is_deeply($tool_copies->(), ["makesnapshot $snap_dir/$raw.snap-one $snap_dir/$raw.copy-X"], 'copies the snapshot, not over the image, which this node would not see at once');
 is_deeply([read_lines("$snap_dir/$raw")], ['first'], 'the image has the contents of the snapshot');
 is_deeply([read_lines("$snap_dir/$raw.snap-two")], ['second'], 'the later snapshot is still there');
 ok(eval { $class->volume_snapshot_rollback($nosnap, 'snap', $raw, 'two'); 1 }, 'rollback also works with lfssnapshots switched off');
 is_deeply([read_lines("$snap_dir/$raw")], ['second'], '... so that snapshots that exist stay usable');
 ok(!eval { $class->volume_snapshot_rollback($snap, 'snap', $raw, 'none'); 1 }, 'rollback to a snapshot that does not exist fails');
+leil_calls();
+
+# copies that were not put in place
+write_file("$snap_dir/$raw$_", "unfinished\n") for '.copy-12-345', '.snap-two.copy-1-2', '.copy-x', '0.copy-1-2';
+write_file("$tmp/leil-refuses", '');
+ok(!eval { $class->volume_snapshot_rollback($snap, 'snap', $raw, 'one'); 1 }, 'a rollback that LeilFS refuses fails');
+is($@, "leil makesnapshot failed: exit code 255 - File exists\n", '... with the reason, which the tool prints among its other output');
+is_deeply([read_lines("$snap_dir/$raw")], ['second'], '... and leaves the image as it is');
+unlink("$tmp/leil-refuses");
+is_deeply([sort map { s/^.*disk-0\.raw//r } glob("$snap_dir/$raw?*")], [qw(.copy-x .snap-one .snap-two 0.copy-1-2)],
+    'copies that an earlier rollback or snapshot did not finish are removed, other files are not');
+unlink("$snap_dir/$raw.copy-x", "$snap_dir/${raw}0.copy-1-2");
+{
+    # the image cannot be replaced: a directory has its name
+    my $dir_image = '100/vm-100-disk-7.raw';
+    make_path("$snap_dir/$dir_image");
+    write_file("$snap_dir/$dir_image.snap-one", "x\n");
+    ok(!eval { $class->volume_snapshot_rollback($snap, 'snap', $dir_image, 'one'); 1 }, 'an image that cannot be replaced is an error');
+    like($@, qr/^unable to replace '\Q$snap_dir\E\/\Q$dir_image\E' - .+$/, '... with the reason');
+    is_deeply([glob("$snap_dir/$dir_image.copy*")], [], '... and the copy is removed');
+    rmdir("$snap_dir/$dir_image");
+    unlink("$snap_dir/$dir_image.snap-one");
+}
 leil_calls();
 
 SKIP: {
@@ -1763,7 +1807,7 @@ leil_calls();
 # linked clones
 my $clone = eval { $class->clone_image($snap, 'snap', $base_image, 101) };
 is($clone, '101/vm-101-disk-0.raw', 'the linked clone of a raw base image is a raw image that does not name the base image') or diag($@);
-is_deeply(leil_calls(), ["makesnapshot $snap_dir/$base_image $snap_dir/101/vm-101-disk-0.raw"], 'made with leil makesnapshot');
+is_deeply($tool_copies->(), ["makesnapshot $snap_dir/$base_image $snap_dir/101/vm-101-disk-0.raw.copy-X"], 'made with leil makesnapshot');
 is_deeply([read_lines("$snap_dir/101/vm-101-disk-0.raw")], ['template'], 'with the contents of the base image');
 is((stat("$snap_dir/101/vm-101-disk-0.raw"))[2] & 0222, 0200, 'and writable, other than the base image');
 is(eval { $class->clone_image($snap, 'snap', $base_image, 101) }, '101/vm-101-disk-1.raw', 'a second clone gets the next name');
@@ -1774,6 +1818,17 @@ ok(!eval { $class->clone_image($snap, 'snap', $base_image, '../1'); 1 }, 'none f
 ok(eval { $class->free_image('snap', $snap, $base_image, 1, 'raw'); 1 }, 'the base image can be removed') or diag($@);
 is_deeply([read_lines("$snap_dir/101/vm-101-disk-0.raw")], ['template'], '... and the clone stays');
 leil_calls();
+
+{
+    # the listing of the directory is older than two of the images in it
+    no warnings qw(once redefine);
+    local *PVE::Storage::Custom::LeilFSPlugin::list_images = sub { return [{ volid => 'snap:101/vm-101-disk-3.raw' }] };
+    write_file("$snap_dir/101/vm-101-disk-$_.raw", '') for 0, 1;
+    symlink('/nowhere', "$snap_dir/101/vm-101-disk-2.raw");
+    is($class->find_free_diskname('snap', $snap, 101, 'raw', 1), 'vm-101-disk-4.raw', 'a name that is taken is not given out, also if a listing does not have it');
+    is($class->find_free_diskname('snap', $snap, 102, 'raw', 1), 'vm-102-disk-0.raw', 'a guest without a directory gets the first name');
+    unlink("$snap_dir/101/vm-101-disk-2.raw");
+}
 
 SKIP: {
     skip 'no qemu-img', 2 if !-x '/usr/bin/qemu-img';
@@ -1829,7 +1884,7 @@ leil_calls();
 {
     no warnings 'once';
     local $PVE::Storage::Custom::LeilFSPlugin::QUOTA_CACHE_TIME = 0;
-    write_file("$tmp/quota-output", "Directory 4711 -- 1024 0 4096 12 0 0\n");
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/diag/ -- 1024 0 4096 12 0 0\n");
     is_deeply(
         $report->('diag', $diag),
         [
