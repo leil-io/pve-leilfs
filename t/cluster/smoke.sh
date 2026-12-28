@@ -38,7 +38,10 @@ note() { printf '      %s\n' "$1"; }
 case "$id" in
     *[!a-z0-9]*) echo "use a storage ID of lower-case letters and digits for this script" >&2; exit 2 ;;
 esac
-exists() { grep -q "^[a-z]*: $id\$" /etc/pve/storage.cfg; }
+cfg=/etc/pve/storage.cfg
+exists() { [ -e "$cfg" ] && grep -q "^[a-z][a-z0-9_-]*: $id\$" "$cfg"; }
+# the lines of the section of the storage, and no line of the next one
+section() { awk -v head="leilfs: $id" '$0 == head { on = 1; next } /^[^ \t#]/ { on = 0 } on' "$cfg"; }
 if exists; then
     echo "storage '$id' exists already" >&2
     exit 2
@@ -59,8 +62,11 @@ is_active() { [ "$(active)" = active ]; }
 one_mount() { [ "$(mounts)" -eq 1 ]; }
 no_mount() { [ "$(mounts)" -eq 0 ]; }
 
+scratch=$(mktemp -d) || exit 2
+
 cleanup() {
     if exists; then pvesm remove "$id" >/dev/null 2>&1; fi
+    rm -rf "$scratch"
 }
 trap cleanup EXIT
 
@@ -95,7 +101,7 @@ else
 fi
 if wait_for 30 is_active; then pass "the storage is active"; else fail "the storage is not active after 30 seconds"; journalctl -u pvestatd -n 5 --no-pager | sed 's/^/      | /'; fi
 if one_mount; then pass "mounted once"; else fail "findmnt shows $(mounts) mounts on $mountpoint"; fi
-if grep -A8 "^leilfs: $id\$" /etc/pve/storage.cfg | grep -q '^\s*shared 1$'; then pass "the section has 'shared 1'"; else fail "no 'shared 1' in the section"; fi
+if section | grep -q '^[[:space:]]*shared 1$'; then pass "the section has 'shared 1'"; else fail "no 'shared 1' in the section"; fi
 if systemctl is-active --quiet "$unit"; then
     pass "the mount process runs in its own scope, $unit"
     systemctl status "$unit" --no-pager 2>/dev/null | grep -E 'leil-mount|sfsmount' | head -n 2 | sed 's/^/      | /'
@@ -107,14 +113,13 @@ echo "== unmount and mount again, ten times, with five activations at once"
 round=1
 while [ "$round" -le 10 ]; do
     if ! umount "$mountpoint"; then fail "round $round: umount"; break; fi
-    for _ in 1 2 3 4 5; do pvesm list "$id" >/dev/null 2>"/tmp/leilsmoke.$$.$round" & done
+    for worker in 1 2 3 4 5; do pvesm list "$id" >/dev/null 2>"$scratch/round-$round-$worker" & done
     wait
     if wait_for 30 one_mount; then :; else
         fail "round $round: $(mounts) mounts after 30 seconds"
-        sed 's/^/      | /' "/tmp/leilsmoke.$$.$round"
+        cat "$scratch"/round-"$round"-* | sed 's/^/      | /'
         break
     fi
-    rm -f "/tmp/leilsmoke.$$.$round"
     round=$(( round + 1 ))
 done
 [ "$round" -gt 10 ] && pass "ten rounds, one mount after each"
@@ -126,7 +131,9 @@ fi
 
 echo "== an image"
 vmid=999999
-if volid=$(pvesm alloc "$id" "$vmid" "vm-$vmid-disk-0.raw" 64M 2>&1 | sed -n "s/.*'\(.*\)'.*/\1/p") && [ -n "$volid" ]; then
+# pvesm says "successfully created '<volume>'", possibly after warnings
+volid=$(pvesm alloc "$id" "$vmid" "vm-$vmid-disk-0.raw" 64M 2>&1 | sed -n "s/^successfully created '\([^']*\)'\$/\1/p" | tail -n 1)
+if [ -n "$volid" ]; then
     pass "allocated $volid"
     if [ -f "$mountpoint/images/$vmid/vm-$vmid-disk-0.raw" ]; then pass "its file is on LeilFS"; else fail "no file for $volid"; fi
     if pvesm free "$volid" >/dev/null 2>&1; then pass "freed it"; else fail "pvesm free $volid"; fi

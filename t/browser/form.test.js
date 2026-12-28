@@ -159,6 +159,7 @@ function params(body) {
         ['lfsoptions', 'ro, NonEmpty', 'ro,nodebug'],
         ['lfsoptions', 'ro,SfsDelayedInit', 'ro,cache=1'],
         ['lfsoptions', 'askpassword', 'ro,cache=1'],
+        ['lfsoptions', 'ro,sfscfgfile=/etc/x', 'ro,cache=1'],
         ['lfsoptions', 'DEBUG', 'ro,cache=1'],
     ]) {
         await input(name).fill(bad);

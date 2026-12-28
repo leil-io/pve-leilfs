@@ -187,6 +187,7 @@ for my $bad (
     [lfsoptions => 'x;y'], [lfsoptions => 'a=$(id)'], [lfsoptions => 'ro,,x'],
     [lfsoptions => '-o ro -x'], [lfsoptions => 'ro,NonEmpty'], [lfsoptions => 'DEBUG'],
     [lfsoptions => 'SfsMaster=other'], [lfsoptions => 'askpassword'], [lfsoptions => 'ro,SfsDelayedInit'],
+    [lfsoptions => 'sfscfgfile=/etc/x'], [lfsoptions => 'xfsmaster=other'],
     [path => 'relative'], [content => 'images,nonsense'],
     [bogus => 1],
 ) {
