@@ -232,7 +232,7 @@ time it writes the file.
 | `unable to mount storage '...': lfsoptions '...' is not valid: the mount option '...' is not allowed` | The storage has a [refused mount option](#refused-mount-options), usually from an earlier version. Remove it with `pvesm set <ID> --lfsoptions ...`. |
 | `unable to mount storage '...': lfsmaster ...`, `lfssubfolder ...` or `lfsoptions ... is not valid` | The setting in `/etc/pve/storage.cfg` is not one the plugin accepts. Correct it. |
 | `storage '...' is not online` | The master does not accept connections on `lfsport` from this node. |
-| `unable to mount storage '...' on '...': ...` | `leil-mount` failed, its last lines of output follow. |
+| `unable to mount storage '...' on '...': leil-mount failed: ...` | `leil-mount` failed, its message follows. The command itself is not repeated, because a password can be among its options. |
 | `a file system of type '...' is mounted on '...', which is not a mount of leil-mount` | Something else is mounted on the mount point. If it is a LeilFS mount, see below. |
 | `the process of an earlier mount is still running (systemd unit 'pve-leilfs-....scope')` | The file system was unmounted, but its process did not exit within five seconds. Check `systemctl status` of the unit. If no guest uses the old mount anymore, stop the unit; the plugin then mounts again. |
 | `directory '...' does not exist or is unreachable` while `findmnt` shows the mount | The process that serves the mount is gone ("Transport endpoint is not connected"). Stop the guests that use it and run `umount <path>`. The plugin mounts the storage again. |
@@ -282,6 +282,30 @@ steps of [TESTING.md](TESTING.md).
 | `/usr/share/pve-leilfs/webui-hook` | Adds and removes the line in `index.html.tpl`. |
 | `/usr/share/pve-leilfs/cleanup-mounts` | Unmounts storages that were removed, run by the timer. |
 | `pve-leilfs-cleanup.timer`, `pve-leilfs-cleanup.service` | systemd units for the above. |
+
+## This repository
+
+| Path | Contents |
+|---|---|
+| `src/PVE/Storage/Custom/LeilFSPlugin.pm` | The storage plugin. |
+| `www/leilfs-storage.js` | The form of the web interface. |
+| `scripts/` | The helpers that the package installs: `webui-hook`, `cleanup-mounts`. |
+| `debian/` | The Debian packaging, with the systemd units and the trigger for `pve-manager`. |
+| `t/` | The tests that `make check` runs. |
+| `TESTING.md` | The tests for a real cluster, with the state of each. |
+| `LICENSE` | The GNU Affero General Public License, version 3. |
+
+**State of version 0.2.0:** its automated tests pass on the storage API
+versions 12 to 17. The tests on a real Proxmox VE cluster with a real LeilFS,
+[TESTING.md](TESTING.md), have not been run yet. Until they have, treat the
+package as a release candidate.
+
+Releases are built on Debian 13 (trixie) with `make deb`. Every file carries
+an SPDX license line and the copyright line of Leil Storage OÜ; keep both in
+new files.
+
+Questions and problems: <support@leil.io>, or an issue in this repository.
+Do not put passwords or the contents of `/etc/pve/priv` into an issue.
 
 ## Building and testing
 
