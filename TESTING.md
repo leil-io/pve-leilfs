@@ -9,14 +9,14 @@
 |---|---|
 | `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `leil`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
-| `t/cluster/gates.sh`, G1 to G3 | passed once with LeilFS 5.13.0, on a single Linux machine without Proxmox VE. **Open on a node** |
-| G5 to G10, and the plugin's own mounting, goals, quota, snapshots, rollback and clones | passed once with LeilFS 5.13.0, on the same kind of machine: one Linux machine without Proxmox VE, with the plugin called directly and `qemu-io` or `fio` in place of a guest. Not checked there: G6 on a client before 5.10.0, G9 with a second node. **Open on a node** |
-| `t/cluster/smoke.sh` | **never run on a node**, only with stand-ins for the commands of Proxmox VE |
-| Package build, install, trigger, removal with dpkg and a dummy pve-manager | once, by hand, during development |
-| **Everything below: a Proxmox VE host, a real `leil-mount`, a real LeilFS** | **open** |
+| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 22 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed, but for one check of the plugin tests: "container rootdir" asks for the state of a running container, and gets no answer for any storage type on that machine. "volume-chain snapshots" does not apply |
+| G5 to G10 | passed once with LeilFS 5.13.0, on one Linux machine without Proxmox VE, with `qemu-io` or `fio` in place of a guest. Not checked: G6 on a client before 5.10.0 |
+| **Everything below on real servers** | **open** |
 
-The plugin itself has not run on Proxmox VE yet. Do not
-release before the gates and tests below have passed.
+Containers on one machine share a kernel, a clock and a disk. That run says
+nothing about speed, power loss, real networks and drives, hardware
+virtualization, or a cluster under load. Do not release before the gates and
+tests below have passed on real servers.
 
 What is new in 0.3 has its own gates, G5 to G10, and its own tests, 17 to 22.
 The stand-in for the `leil` tool in the automated tests does what the manual
@@ -27,6 +27,7 @@ check.
 
 | Script | Does | Covers |
 |---|---|---|
+| `make check-proxmox` | Everything in containers, on a machine with Docker. **Not on a node**, see `t/proxmox/README.md`. Start here: what fails there does not need a cluster to be found. | Parts of tests 2 to 10, 14 and 17 to 22 |
 | `t/cluster/gates.sh <master> [<port> [<subfolder>]]` | Mounts by hand on a temporary directory, looks at the mount and its process, unmounts. Proxmox VE is not involved. | G1 to G3, and how long the mount process takes to exit |
 | `t/cluster/smoke.sh --yes <master> <subfolder>` | Adds a storage `leilsmoke`, checks mount and scope, tries input that must be refused, ten rounds of unmount and remount, an image, removal. **Changes the storage configuration.** | Parts of tests 1, 2, 5 and 10 |
 | `make check-browser` on a node | The form in the web interface of that node's version, against a stand-in API. See `t/browser/README.md`. | The form, not the plugin |
@@ -34,9 +35,13 @@ check.
 `gates.sh` prints `NOT CHECKED` for what it could not find out, and then ends
 with status 3 instead of 0. That is not a pass: do those checks by hand.
 
-Neither shell script has run on a Proxmox VE node yet. Read them before the
-first run and treat a failure of the script itself as a finding about the
-script.
+Both shell scripts have run on Proxmox VE in containers only. Read them before
+the first run on a node.
+
+The storage plugin tests of Proxmox VE can also run on a real node, in a test
+cluster: `apt install proxmox-storage-plugin-tests` from its repository
+`devel`, then `proxmox-test-runner storage-plugin-validation leil1`. See
+<https://pve.proxmox.com/wiki/Storage_Plugin_Test_Suite>.
 
 ## Setup
 
@@ -218,6 +223,14 @@ guests' logs, no hang at shutdown). After the reboot the storage is mounted
 once, without action, and both guests are running. A file written before the
 reboot verifies.
 
+3. The same on a node that also runs a LeilFS master and a chunkserver, with
+   the setting of the user guide ("LeilFS servers on a Proxmox VE node") and
+   the disks of the chunkserver in `/etc/fstab` with `nofail`. Expected in
+   `journalctl -b -1`: the guests stop, then the scope of the storage, then the
+   LeilFS servers, then their disks are unmounted. No line has "target is
+   busy", and `leil-mount` never reports that it cannot connect to the master.
+   After the start, the chunkserver has all its disks.
+
 ### 7. Live migration
 
 1. VM 9001 on node1 with a disk on `leil1`, running `fio` as in test 4 and a
@@ -251,6 +264,10 @@ cannot be removed, the note is kept. Pruning leaves the two newest and the
 protected one. The restored guests boot. The second protection is refused.
 
 ### 9. Upgrade from 0.1.x (0.1.1 and 0.1.2)
+
+A first try in containers, with the earlier package in a file:
+`LEILFS_TEST_OLD_DEB=<file> t/proxmox/run scenarios upgrade`. This has been
+done with 0.2.0 only.
 
 Run this once from 0.1.1 and once from 0.1.2, each on a node with a VM running
 from a LeilFS storage. Give the storages settings in the forms that 0.1.x

@@ -8,3 +8,4 @@
 /debian/*.debhelper.log
 /debian/libpve-storage-custom-leilfs-perl/
 pve-leilfs.8
+/t/proxmox/results/

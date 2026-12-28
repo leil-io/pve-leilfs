@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Two Proxmox VE nodes and a LeilFS of one master and three chunkservers.
+# Use ./run, which also makes a cluster of the nodes and adds the storage.
+
+name: pve-leilfs-test
+
+x-chunkserver: &chunkserver
+  image: leilfs/leil-chunkserver:${LEILFS_TAG:-5.13.0-1-ubuntu-24.04}
+  platform: linux/amd64
+  environment:
+    MASTER_HOST: leil-master
+  depends_on: [leil-master]
+  restart: on-failure
+
+x-node: &node
+  image: pve-leilfs-test-node
+  platform: linux/amd64
+  build:
+    context: ../..
+    dockerfile: t/proxmox/Dockerfile
+    args:
+      LEILFS_TAG: ${LEILFS_TAG:-5.13.0-1-ubuntu-24.04}
+  # systemd, FUSE, loop devices and nested containers
+  privileged: true
+  cgroup: private
+  tmpfs: [/run, /run/lock]
+  stop_grace_period: 3m
+
+services:
+  leil-master:
+    image: leilfs/leil-master:${LEILFS_TAG:-5.13.0-1-ubuntu-24.04}
+    platform: linux/amd64
+    hostname: leil-master
+    volumes:
+      # nocopy: the image only prepares the metadata if this folder is empty.
+      - type: volume
+        source: master
+        target: /var/lib/leil
+        volume: {nocopy: true}
+  chunkserver1:
+    <<: *chunkserver
+    volumes: [chunks1:/mnt/hdd1]
+  chunkserver2:
+    <<: *chunkserver
+    volumes: [chunks2:/mnt/hdd1]
+  chunkserver3:
+    <<: *chunkserver
+    volumes: [chunks3:/mnt/hdd1]
+  node1:
+    <<: *node
+    hostname: node1
+    volumes: [guest-image:/var/lib/guest-image]
+  node2:
+    <<: *node
+    hostname: node2
+
+volumes:
+  master:
+  chunks1:
+  chunks2:
+  chunks3:
+  guest-image:

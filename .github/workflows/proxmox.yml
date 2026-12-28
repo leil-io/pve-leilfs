@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+name: Proxmox VE
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 3 * * 1' # new packages of Proxmox VE
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proxmox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make room, allow virtualization
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+          sudo modprobe -a loop fuse tun
+      - name: Start two nodes and a LeilFS
+        run: t/proxmox/run up
+      - name: make check, with the Proxmox VE of the node
+        run: t/proxmox/run unit && node t/webform.js
+      - name: Storage plugin tests of Proxmox VE
+        if: success() || failure()
+        run: t/proxmox/run suite
+      - name: ... with a running guest
+        if: success() || failure()
+        run: t/proxmox/run guest
+      - name: Gates and smoke test
+        if: success() || failure()
+        run: t/proxmox/run scripts
+      - name: Scenarios of this plugin
+        if: success() || failure()
+        run: t/proxmox/run scenarios
+      - name: Logs of the nodes
+        if: failure()
+        run: |
+          for node in node1 node2; do
+            docker compose -f t/proxmox/compose.yml exec -T "$node" \
+              journalctl --no-pager -b > "t/proxmox/results/$node.log" || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: t/proxmox/results/

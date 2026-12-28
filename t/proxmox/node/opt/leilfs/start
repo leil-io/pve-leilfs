@@ -1,0 +1,8 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Runs the LeilFS program of the name this script is called by, with the
+# libraries it came with. In the process list it looks like an installed one.
+name=${0##*/}
+LD_LIBRARY_PATH=/opt/leilfs/lib exec -a "/usr/bin/$name" "/opt/leilfs/$name" "$@"

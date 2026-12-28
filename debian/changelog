@@ -18,8 +18,11 @@ libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
     as the size of the storage.
   * New setting "lfssnapshots": snapshots and linked clones of raw images,
     made as copies that share their data on LeilFS (leil makesnapshot).
-    Tried with LeilFS 5.13.0 on one machine, not yet on a Proxmox VE
-    cluster, see TESTING.md.
+    Tried with LeilFS 5.13.0 and Proxmox VE 9.3.1 in containers, not yet on
+    real servers, see TESTING.md.
+  * Order the mount after remote-fs-pre.target, so that servers of LeilFS on
+    the same node can be stopped after it. The user guide has the setting
+    for these servers.
   * New command "pve-leilfs status", which reports the state of the LeilFS
     storages of a node and changes nothing.
   * Accept the content type "import" and the settings format, preallocation,
@@ -31,6 +34,8 @@ libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
   * Web interface: fields for the password, with a box to remove it, and,
     as advanced settings, for goal, trash time, quota and snapshots.
   * Ship the user guide, docs/USER-GUIDE.md.
+  * New tests in t/proxmox: the storage plugin tests of Proxmox VE and tests
+    of this plugin, on two nodes and a LeilFS in containers.
 
  -- Leil Storage OÜ <support@leil.io>  Mon, 28 Dec 2026 18:00:00 +0200
 

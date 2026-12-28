@@ -43,6 +43,12 @@ check:
 check-browser:
 	node t/browser/form.test.js
 
+# The plugin on two Proxmox VE nodes with a LeilFS, in privileged containers.
+# Needs Docker, see t/proxmox/README.md.
+.PHONY: check-proxmox
+check-proxmox:
+	t/proxmox/run
+
 .PHONY: deb
 deb:
 	dpkg-buildpackage -b -us -uc

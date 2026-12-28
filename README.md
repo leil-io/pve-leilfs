@@ -220,6 +220,10 @@ anything but that one line, the plugin does not use it and says so.
 In the form, an empty password field leaves the password as it is, and the
 box "Remove the password" removes it.
 
+The master lets a client in if any line of its exports allows it. A line
+without a password for the same folder, or with `alldirs` for a folder above
+it, makes the password useless.
+
 ### Goals and trash time
 
     pvesm set leil1 --lfsgoal ec_4_2
@@ -360,7 +364,10 @@ after the mount point, for example `pve-leilfs-mnt-pve-leil1.scope`. Without
 it, the process that serves the mount would belong to the Proxmox VE service
 that happened to mount the storage, and `systemctl restart pvestatd` would end
 it, under running guests. On shutdown, systemd stops the scope after the guests
-and before the network.
+and before the network. If servers of LeilFS run on the node itself, systemd
+has to know that the scope needs them, or it stops them first, under running
+guests: see [LeilFS servers on a Proxmox VE node](docs/USER-GUIDE.md#servers-on-nodes)
+in the user guide.
 
 After an unmount, the process of `leil-mount` takes a moment to exit, and
 systemd does not start a second scope of the same name. A mount right after
@@ -618,17 +625,18 @@ to G10 of [TESTING.md](TESTING.md) check them:
 | `scripts/` | What the package installs besides the plugin: the command `pve-leilfs` and the helpers `webui-hook` and `cleanup-mounts`. |
 | `debian/` | The Debian packaging, with the systemd units and the trigger for `pve-manager`. |
 | `docs/` | The user guide, which the package installs with this file. |
-| `t/` | The tests that `make check` runs, the browser test of the form (`t/browser/`) and two scripts for a real node (`t/cluster/`). |
+| `t/` | The tests that `make check` runs, the browser test of the form (`t/browser/`), a Proxmox VE cluster with a LeilFS in containers (`t/proxmox/`) and two scripts for a real node (`t/cluster/`). |
 | `TESTING.md` | The tests for a real cluster, with the state of each. |
 | `LICENSE` | The GNU Affero General Public License, version 3. |
 
 **State of version 0.3.0:** its automated tests pass on the storage API
-versions 12 to 17. The tests on a real Proxmox VE cluster with a real LeilFS,
-[TESTING.md](TESTING.md), have not been run yet. What is new in 0.3 rests on
-[assumptions about LeilFS](#what-the-plugin-assumes-about-leilfs), which were
-checked with LeilFS 5.13.0 on one machine without Proxmox VE. Until the gates
-and tests of TESTING.md have passed on a cluster, treat the package as a
-preview, and `lfssnapshots` as experimental.
+versions 12 to 17. On Proxmox VE 9.3.1 with LeilFS 5.13.0, two nodes in
+containers on one machine, it passes its own tests in
+[t/proxmox](t/proxmox/README.md) and the storage plugin tests of Proxmox VE,
+except for one check that fails there for every storage type. It has not run
+on a cluster of real servers yet: the tests in [TESTING.md](TESTING.md) are
+open. Until they have passed, treat the package as a preview, and
+`lfssnapshots` as experimental.
 
 Releases are built on Debian 13 (trixie) with `make deb`. Every file carries
 an SPDX license line and the copyright line of Leil Storage OÜ; keep both in
@@ -642,6 +650,7 @@ Do not put passwords or the contents of `/etc/pve/priv` into an issue.
     make deb             # needs debhelper
     make check           # also run by the package build
     make check-browser   # the form in a headless browser, see t/browser/README.md
+    make check-proxmox   # Proxmox VE and LeilFS in containers, see t/proxmox/README.md
 
 `make check` runs four test files. `t/webui-hook.t` runs anywhere.
 `t/plugin.t` and `t/api.t` need `libpve-storage-perl` and are skipped without

@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Copies programs and their libraries to /out, except those of the C library:
+# the programs run with the one of the node, which has to be as new.
+
+set -eu
+
+mkdir -p /out/lib
+for program in "$@"; do
+    file=$(readlink -f "$(command -v "$program")")
+    cp "$file" "/out/$program"
+    ldd "$file" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | while read -r library; do
+        case "${library##*/}" in
+            libc.so.* | libm.so.* | libpthread.so.* | libdl.so.* | librt.so.* | libresolv.so.*) ;;
+            *) cp -L "$library" /out/lib/ ;;
+        esac
+    done
+done
