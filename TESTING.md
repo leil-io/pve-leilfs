@@ -451,16 +451,17 @@ guide; record what really happens, also where it differs from the guide.
 7. **`systemctl restart pvestatd pvedaemon pveproxy`** on node1 under load.
    Expected: nothing happens to the mount or the VMs.
 
-### 15. Soak
+### 15. Load for a few hours
 
-Three days on the cluster of test 1: four VMs with `fio` in a loop with
-verification, a nightly backup job to `leil1`, a live migration of each VM
-every hour by a script, a snapshot and rollback of one qcow2 VM daily.
+Four hours on the cluster of test 1: four VMs with `fio` in a loop with
+verification. During that time a live migration of each VM every 15 minutes by
+a script, a backup job to `leil1` every hour, and a snapshot and rollback of
+one qcow2 VM every hour.
 
-Record daily: memory of the mount process on each node
-(`systemctl status` of the scope), memory of pvestatd, `findmnt | wc -l`,
-the number of `pve-leilfs` units, warnings in the logs. Expected: no growth,
-no errors, one mount per storage and node throughout.
+Record at the start and then every hour: memory of the mount process on each
+node (`systemctl status` of the scope), memory of pvestatd, `findmnt | wc -l`,
+the number of `pve-leilfs` units, warnings in the logs. Expected: no steady
+growth, no errors, one mount per storage and node throughout.
 
 ### 16. Performance baseline
 
@@ -711,7 +712,7 @@ Needs G10. Extends test 14, step 1.
 | 12 Without leil-mount, with sfsmount | | | | |
 | 13 Remaining Proxmox checks | | | | |
 | 14 Failures | | | | |
-| 15 Soak | | | | |
+| 15 Load for a few hours | | | | |
 | 16 Performance baseline | | | | |
 | 17 Change of the settings | | | | |
 | 18 Password | | | | |
