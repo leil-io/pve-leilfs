@@ -50,7 +50,9 @@ wait_for() {
     done
 }
 
-node_ready() { on "$1" pvesh get "/nodes/$1/status" --output-format json; }
+# pveproxy creates the certificates of the node when it starts. "pvecm create"
+# fails if it does the same at that moment.
+node_ready() { on "$1" sh -c "systemctl -q is-active pveproxy && pvesh get /nodes/$1/status --output-format json"; }
 storage_active() { on "$1" sh -c "pvesm status --storage $STORAGE | grep -q ' active '"; }
 has_quorum() { on "$1" sh -c "pvecm status | grep -q '^Quorate: *Yes' && touch /etc/pve/test-node && rm /etc/pve/test-node"; }
 is_member() { on node1 sh -c 'pvecm nodes | grep -qw node2'; }
