@@ -688,8 +688,11 @@ sub uses_systemd {
 #
 # remote-fs-pre.target is there for services that remote file systems need. If
 # the servers of LeilFS run on the node itself and are ordered before that
-# target (see the user guide), they are stopped after the scope, and not under
-# running guests. Without such a service the target has no effect.
+# target (see 'pve-leilfs servers'), they are stopped after the scope, and not
+# under running guests. Without such a service the target has no effect.
+#
+# Proxmox Backup Server can run on a node, too, and have a datastore on the
+# storage. It keeps files open there, so it is stopped before the scope.
 sub scope_command {
     my ($storeid, $path) = @_;
 
@@ -703,7 +706,8 @@ sub scope_command {
         '--unit=' . scope_unit_name($path),
         "--description=LeilFS mount of Proxmox VE storage '$storeid' on $path",
         '--property=After=network-online.target remote-fs-pre.target',
-        '--property=Before=pve-guests.service pve-ha-lrm.service',
+        '--property=Before=pve-guests.service pve-ha-lrm.service proxmox-backup.service'
+            . ' proxmox-backup-proxy.service',
         '--',
     );
 }

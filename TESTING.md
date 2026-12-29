@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- Copyright (C) 2026 Leil Storage OÜ -->
 
-# Test list for libpve-storage-custom-leilfs-perl 0.3.0
+# Test list for libpve-storage-custom-leilfs-perl 0.4.0
 
 ## Status
 
@@ -687,6 +687,26 @@ Needs G10. Extends test 14, step 1.
    with `pvesm set leil1 --lfsoptions <name>=x`), also under a prefix other
    than `sfs`. Report a name that is accepted.
 
+### 23. Version 0.4: servers of LeilFS on a node
+
+On a node that runs a chunkserver, or a master, whose disks have `nofail` in
+`/etc/fstab`:
+
+1. `pve-leilfs servers` finds every server and all disks of the chunkserver.
+   Compare with the list of disks of the chunkserver.
+2. `pve-leilfs servers --fix`. Expected: no service was restarted
+   (`systemctl show -p ActiveEnterTimestamp <service>` before and after).
+   `pve-leilfs servers` reports `OK` only.
+3. Shut the node down with running guests on the storage. Expected: no "target
+   is busy" and no "Failed unmounting" on the console, all disks unmounted.
+4. After the start, the chunkserver runs with all disks.
+5. Unplug one disk while the node is off, and start it. Expected: the node
+   starts, the chunkserver does not. Follow the user guide to start it without
+   the disk.
+6. With Proxmox Backup Server on the node and a datastore on the storage:
+   `systemctl show -p Before 'pve-leilfs-mnt-*.scope'` names its two services,
+   and test 3 passes as well.
+
 ## Result
 
 | Test | Proxmox VE version | Date | Result | Notes |
@@ -721,3 +741,4 @@ Needs G10. Extends test 14, step 1.
 | 20 Snapshots and clones | | | | |
 | 21 Recovery | | | | |
 | 22 The rest of 0.3 | | | | |
+| 23 Servers of LeilFS on a node | | | | |

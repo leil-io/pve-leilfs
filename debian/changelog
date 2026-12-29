@@ -1,3 +1,16 @@
+libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
+
+  * New command "pve-leilfs servers" for nodes that also run servers of
+    LeilFS: it reports whether systemd stops them after the guests and the
+    storages, and with --fix it sets that order. In the wrong order, a
+    shutdown takes minutes, guests lose writes and the disks of a
+    chunkserver are busy. "pve-leilfs status" reports the same.
+  * Stop Proxmox Backup Server, if it runs on the node, before a LeilFS
+    storage is unmounted. It keeps files of its datastores open. For a
+    storage that is mounted, this takes effect with its next mount.
+
+ -- Leil Storage OÜ <support@leil.io>  Tue, 29 Dec 2026 18:00:00 +0200
+
 libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
 
   * New command "pve-leilfs remount <storage>": mount a storage again on a

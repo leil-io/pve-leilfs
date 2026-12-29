@@ -41,7 +41,7 @@ cluster.
 
 ## Installation
 
-    apt install ./libpve-storage-custom-leilfs-perl_0.3.0_all.deb
+    apt install ./libpve-storage-custom-leilfs-perl_0.4.0_all.deb
 
 The Proxmox VE services load the plugin by themselves, guests keep running.
 Reload the web interface in the browser.
@@ -66,7 +66,7 @@ mounted. What changes for a storage that exists:
 
 ### Upgrade from 0.1.x (0.1.1 or 0.1.2)
 
-    apt install ./libpve-storage-custom-leilfs-perl_0.3.0_all.deb
+    apt install ./libpve-storage-custom-leilfs-perl_0.4.0_all.deb
     apt install --reinstall pve-manager
 
 The second command restores the original files of the web interface. The form
@@ -374,8 +374,10 @@ that happened to mount the storage, and `systemctl restart pvestatd` would end
 it, under running guests. On shutdown, systemd stops the scope after the guests
 and before the network. If servers of LeilFS run on the node itself, systemd
 has to know that the scope needs them, or it stops them first, under running
-guests: see [LeilFS servers on a Proxmox VE node](docs/USER-GUIDE.md#servers-on-nodes)
-in the user guide.
+guests: `pve-leilfs servers` reports it, and `pve-leilfs servers --fix` sets
+the order, see [LeilFS servers on a Proxmox VE node](docs/USER-GUIDE.md#servers-on-nodes)
+in the user guide. Proxmox Backup Server, if it runs on the node, is stopped
+before the scope, because it keeps files of its datastores open.
 
 After an unmount, the process of `leil-mount` takes a moment to exit, and
 systemd does not start a second scope of the same name. A mount right after
@@ -457,6 +459,7 @@ until the next reboot, as with the network file systems of Proxmox VE.
     pve-leilfs status            # all LeilFS storages
     pve-leilfs status leil1
     pve-leilfs remount leil1
+    pve-leilfs servers           # servers of LeilFS on this node, --fix sets their order
 
 `status` reports what a node knows about its LeilFS storages, and changes
 nothing:
@@ -616,11 +619,13 @@ to G10 of [TESTING.md](TESTING.md) check them:
 | File | Purpose |
 |---|---|
 | `/usr/share/perl5/PVE/Storage/Custom/LeilFSPlugin.pm` | The storage plugin. |
+| `/usr/share/perl5/PVE/Storage/Custom/LeilFSPlugin/Servers.pm` | Finds the servers of LeilFS on a node, for `pve-leilfs servers`. |
 | `/usr/share/pve-manager/js/leilfs-storage.js` | The form of the web interface. |
 | `/usr/share/pve-leilfs/webui-hook` | Adds and removes the line in `index.html.tpl`. |
 | `/usr/share/pve-leilfs/cleanup-mounts` | Unmounts storages that were removed, run by the timer. |
-| `/usr/sbin/pve-leilfs` | The command for status and remount. |
+| `/usr/sbin/pve-leilfs` | The command for status, remount and servers. |
 | `/etc/pve/priv/storage/<ID>.pw` | The password of a storage, if it has one. |
+| `/etc/systemd/system/<service>.d/pve-leilfs.conf` | Only after `pve-leilfs servers --fix`: the order for a server of LeilFS. It stays when the package is removed, and does no harm then. |
 | `/run/pve-leilfs/<ID>` | What this node mounted the storage with, until the next reboot. |
 | `pve-leilfs-cleanup.timer`, `pve-leilfs-cleanup.service` | systemd units for the above. |
 
@@ -628,7 +633,7 @@ to G10 of [TESTING.md](TESTING.md) check them:
 
 | Path | Contents |
 |---|---|
-| `src/PVE/Storage/Custom/LeilFSPlugin.pm` | The storage plugin. |
+| `src/PVE/Storage/Custom/` | The storage plugin, and the module behind `pve-leilfs servers`. |
 | `www/leilfs-storage.js` | The form of the web interface. |
 | `scripts/` | What the package installs besides the plugin: the command `pve-leilfs` and the helpers `webui-hook` and `cleanup-mounts`. |
 | `debian/` | The Debian packaging, with the systemd units and the trigger for `pve-manager`. |
@@ -637,7 +642,7 @@ to G10 of [TESTING.md](TESTING.md) check them:
 | `TESTING.md` | The tests for a real cluster, with the state of each. |
 | `LICENSE` | The GNU Affero General Public License, version 3. |
 
-**State of version 0.3.0:** its automated tests pass on the storage API
+**State of version 0.4.0:** its automated tests pass on the storage API
 versions 12 to 17. On Proxmox VE 9.3.1 with LeilFS 5.13.0, two nodes in
 containers on one machine, it passes its own tests in
 [t/proxmox](t/proxmox/README.md) and the storage plugin tests of Proxmox VE.

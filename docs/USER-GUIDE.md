@@ -5,7 +5,7 @@
 
 This guide takes you from a Proxmox VE cluster and a LeilFS to guests that
 run from LeilFS, and through the tasks that come up afterwards. It is written
-for version 0.3.0 of `libpve-storage-custom-leilfs-perl`.
+for version 0.4.0 of `libpve-storage-custom-leilfs-perl`.
 
 For every setting and message in detail, see `README.md`. For what has been
 tested and what has not, see `TESTING.md`. Both come with the package, in
@@ -53,7 +53,7 @@ machine. A node mounts from one address. For a setup of two machines, see
 
 On **every** node of the cluster:
 
-    apt install ./libpve-storage-custom-leilfs-perl_0.3.0_all.deb
+    apt install ./libpve-storage-custom-leilfs-perl_0.4.0_all.deb
 
 Running guests are not touched. Then reload the Proxmox VE web interface in
 your browser, so that it loads the form for LeilFS.
@@ -226,41 +226,44 @@ storage needs them. Otherwise it stops them first when the node shuts down,
 while guests still run: guests lose writes, disks of the chunkserver cannot be
 unmounted ("target is busy"), and the shutdown can take minutes.
 
-Do this once on every node that runs LeilFS servers:
+Do this once on every node that runs LeilFS servers, while all disks of the
+chunkserver are mounted:
 
-1. Find the names of the services:
+    pve-leilfs servers          # which servers run here, and is the order right?
+    pve-leilfs servers --fix    # set the order for those that need it
 
-       systemctl list-units --type=service '*master*' '*chunkserver*'
+The command finds the servers by their programs, so it does not matter what
+their services are called. It stops or restarts nothing. The next shutdown
+uses the new order. For each service it writes a file such as
+`/etc/systemd/system/<service>.d/pve-leilfs.conf`:
 
-2. Run `systemctl edit <service>` for each of them and enter these lines. For
-   a chunkserver, name all its data disks and metadata disks in the last line.
-   Leave the last line out for the master, unless its data is on a disk of its
-   own.
+    [Unit]
+    Wants=remote-fs-pre.target
+    Before=remote-fs-pre.target
+    RequiresMountsFor=/mnt/hdd1 /mnt/hdd2
 
-       [Unit]
-       Wants=remote-fs-pre.target
-       Before=remote-fs-pre.target
-       RequiresMountsFor=/mnt/hdd1 /mnt/hdd2
+Run it again after you added a disk. After the next shutdown, check that no
+disk was busy:
 
-   If the servers run in containers, do the same for the service that runs the
-   containers, for example `docker.service`.
+    journalctl -b -1 | grep -iE 'busy|failed unmounting'
 
-3. Reboot the node once, when its guests can be stopped. Check that no disk was
-   busy:
+If the servers run in containers, the command only reports them. Enter the
+first three lines yourself for the service that runs the containers, with
+`systemctl edit docker.service` for example, and a line `RequiresMountsFor`
+with all data disks and metadata disks.
 
-       journalctl -b -1 | grep -iE 'busy|failed unmounting'
-
-The last line has a second use. It makes the chunkserver wait for its disks
-when the node starts. Without it, and with disks that have the option `nofail`
-in `/etc/fstab`, the chunkserver can start first, find empty folders, and
+The line `RequiresMountsFor` has a second use. It makes the chunkserver wait
+for its disks when the node starts. Without it, and with disks that have the
+option `nofail` in `/etc/fstab`, the chunkserver can start first, find empty folders, and
 report the data of those disks as missing.
 
 If one of these disks is dead or missing when the node starts, its chunkserver
 does not start at all. That is on purpose: it must not write into the empty
 folder where the disk should be. To start it with the other disks, take the
 disk out of the list of disks of the chunkserver and out of the line
-`RequiresMountsFor`, then start the service. LeilFS makes the missing copies
-again from the other servers, if the goal allows it.
+`RequiresMountsFor` in the file named above, run `systemctl daemon-reload`,
+then start the service. LeilFS makes the missing copies again from the other
+servers, if the goal allows it.
 
 `nofail` belongs into the lines of these disks in `/etc/fstab`, if you want the
 node to start without them. It does not belong into the settings of the
@@ -358,7 +361,8 @@ the other one can run guests and restore backups, after a few steps by hand.
 What follows was tried in containers with LeilFS 5.13.0, Proxmox VE 9.3.1 and
 Proxmox Backup Server 4.2.16. Try it with your machines before you need it.
 
-**Set the order of the servers first**, on both machines, as described in
+**Set the order of the servers first**, on both machines, with
+`pve-leilfs servers --fix`, see
 [LeilFS servers on a Proxmox VE node](#servers-on-nodes).
 
 **One cluster, or two installations.** Both work, with different limits:
@@ -397,6 +401,10 @@ changed in Proxmox VE. For guests that were running, see
 [After the master was away](#master-away).
 
 When the machine with the shadow master fails, there is nothing to do.
+
+LeilFS can also move the master and its address by itself. That needs a third
+machine, which can be small and only votes. See `man leil-uraft`; it has not
+been tried with this plugin.
 
 **When the failed machine is back**, it must not have the address of the
 master. Without the address, its LeilFS master disturbs nobody, even if it
@@ -546,7 +554,7 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Log says `the LeilFS tool 'leil' is not installed on node ...` | A setting of the storage needs the `leil` tool of the LeilFS client. | Install a current LeilFS client on that node. |
 | Commands such as `ls` or `df` hang, and cannot be ended | The master is away, or the node cannot reach it. Programs wait until it answers. | They continue when it is back. If it stays away, stop the guests that use the storage, then run `umount -f -l /mnt/pve/leil1`. This ends the waiting programs with an error. The node mounts the storage again when the master answers. |
 | Log says `the process of an earlier mount is still running` | The storage was unmounted, but its process did not exit. | If no guest uses the old mount anymore: `systemctl stop '<the unit named in the message>'`. |
-| On shutdown, the console says `target is busy` or `Failed unmounting` for a disk of a chunkserver, or the shutdown hangs | Servers of LeilFS run on this node and are stopped before the guests. | See [LeilFS servers on a Proxmox VE node](#servers-on-nodes). |
+| On shutdown, the console says `target is busy` or `Failed unmounting` for a disk of a chunkserver, or the shutdown hangs | Servers of LeilFS run on this node and are stopped before the guests. | `pve-leilfs servers --fix`, see [LeilFS servers on a Proxmox VE node](#servers-on-nodes). |
 | A live migration wants to copy the disk | The storage is not marked as shared. | Edit the storage and tick **Shared**. |
 | After removing a storage, a node still has it mounted | A guest on that node still uses it. | Stop or move the guest. The node unmounts within about two minutes. |
 | The Add dialog does not offer LeilFS | The browser has an old copy of the web interface, or the line that loads the form is missing. | Reload the browser. If that does not help: `/usr/share/pve-leilfs/webui-hook add`. |

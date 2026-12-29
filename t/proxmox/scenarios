@@ -384,7 +384,7 @@ END
     return "$status"
 }
 t_shutdown_order() {
-    # servers of LeilFS on the node itself, with the setting of the user guide
+    # servers of LeilFS on the node itself, with the order that the command sets
     NODE=node2 sh_on_node <<'END' || return 1
 mkdir -p /etc/leil /var/lib/leil-m /var/lib/leil-c /mnt/hdd1
 [ -s /var/lib/leil-m/metadata.sfs ] || cp /opt/leilfs/metadata.sfs.empty /var/lib/leil-m/metadata.sfs
@@ -394,15 +394,24 @@ printf 'WORKING_USER = root\nWORKING_GROUP = root\nDATA_PATH = /var/lib/leil-c\n
 echo /mnt/hdd1 > /etc/leil/hdd
 [ -e /srv/disk1 ] || { truncate -s 2G /srv/disk1; mkfs.ext4 -q /srv/disk1; echo '/srv/disk1 /mnt/hdd1 ext4 loop,nofail 0 0' >> /etc/fstab; }
 for n in master chunkserver; do
-    printf '[Unit]\nAfter=network-online.target\nWants=remote-fs-pre.target\nBefore=remote-fs-pre.target\n%s\n[Service]\nType=forking\nExecStart=/usr/bin/leil-%s -c /etc/leil/%s start\nExecStop=/usr/bin/leil-%s -c /etc/leil/%s stop\n[Install]\nWantedBy=multi-user.target\n' \
-        "$([ $n = chunkserver ] && echo RequiresMountsFor=/mnt/hdd1)" $n $n $n $n > /etc/systemd/system/leil-$n.service
+    printf '[Unit]\nAfter=network-online.target\n[Service]\nType=forking\nExecStart=/usr/bin/leil-%s -c /etc/leil/%s start\nExecStop=/usr/bin/leil-%s -c /etc/leil/%s stop\n[Install]\nWantedBy=multi-user.target\n' \
+        $n $n $n $n > /etc/systemd/system/test-$n.service
 done
 systemctl daemon-reload; mountpoint -q /mnt/hdd1 || mount /mnt/hdd1
-systemctl enable --now leil-master leil-chunkserver 2>/dev/null; sleep 5
+systemctl enable --now test-master test-chunkserver 2>/dev/null; sleep 5
+# the command finds them, whatever their names are, and sets the order
+rm -rf /etc/systemd/system/test-*.service.d; systemctl daemon-reload
+! pve-leilfs servers > /tmp/servers; grep -c WARN /tmp/servers | grep -qx 3
+pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
+pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
+pve-leilfs status leil1 | grep -q 'LeilFS servers' && exit 1
 mkdir -p /mnt/t; leil-mount -H localhost /mnt/t >/dev/null 2>&1; mkdir -p /mnt/t/pve; umount /mnt/t
 pvesm add leilfs own --lfsmaster localhost --lfssubfolder /pve --nodes node2 --content images
 qm create 811 --memory 64 --scsihw virtio-scsi-single --scsi0 own:1 --onboot 1 --startup down=10 >/dev/null; qm start 811 >/dev/null
 systemctl list-units --no-legend 'pve-leilfs-mnt-pve-own.scope' | grep -q running
+# a stand-in for Proxmox Backup Server, which keeps a file of its datastore open
+printf '[Service]\nExecStart=/bin/sh -c "exec 9>/mnt/pve/own/lock; exec sleep infinity"\n' > /run/systemd/system/proxmox-backup-proxy.service
+systemctl daemon-reload; systemctl start proxmox-backup-proxy
 date +%s > /root/before-shutdown
 END
     compose stop node2 >/dev/null 2>&1
@@ -417,14 +426,16 @@ END
 journalctl --no-pager --since "@$(cat /root/before-shutdown)" | sed '/running in system mode/,$d' > /tmp/shutdown
 line() { grep -nE "$1" /tmp/shutdown | tail -1 | cut -d: -f1; }
 guests=$(line 'Stopped pve-guests.service'); scope=$(line 'Stopped pve-leilfs-mnt-pve-own.scope')
-server=$(line 'Stopping leil-master.service'); disk=$(line 'Unmounting mnt-hdd1.mount')
-echo "lines of the log: guests $guests, storage $scope, server $server, disk $disk"
-! grep -iE 'target is busy|Failed unmounting mnt-hdd1' /tmp/shutdown
-[ "$guests" -lt "$scope" ] && [ "$scope" -lt "$server" ] && [ "$server" -lt "$disk" ]
+server=$(line 'Stopping test-master.service'); disk=$(line 'Unmounting mnt-hdd1.mount')
+backup=$(line 'Stopped proxmox-backup-proxy.service')
+echo "lines of the log: guests $guests, backup $backup, storage $scope, server $server, disk $disk"
+! grep -iE 'target is busy|Failed unmounting mnt-(hdd1|pve-own)' /tmp/shutdown
+[ "$guests" -lt "$scope" ] && [ "$backup" -lt "$scope" ] && [ "$scope" -lt "$server" ] && [ "$server" -lt "$disk" ]
 END
     NODE=node2 sh_on_node <<'END'
-qm stop 811 >/dev/null 2>&1; qm destroy 811 --purge >/dev/null 2>&1; pvesm remove own >/dev/null 2>&1
-umount /mnt/pve/own 2>/dev/null; systemctl disable --now leil-chunkserver leil-master 2>/dev/null; true
+set +e
+qm stop 811 >/dev/null 2>&1; qm destroy 811 --purge >/dev/null 2>&1; systemctl stop proxmox-backup-proxy
+pvesm remove own >/dev/null 2>&1; umount /mnt/pve/own 2>/dev/null; systemctl disable --now test-chunkserver test-master 2>/dev/null; true
 END
     return "$status"
 }

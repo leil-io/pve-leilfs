@@ -620,7 +620,8 @@ for my $folder (sort keys %folders) {
             '--unit=pve-leilfs-mnt-pve-leil\x2dfs.scope',
             "--description=LeilFS mount of Proxmox VE storage 'one' on /mnt/pve/leil-fs",
             '--property=After=network-online.target remote-fs-pre.target',
-            '--property=Before=pve-guests.service pve-ha-lrm.service',
+            '--property=Before=pve-guests.service pve-ha-lrm.service proxmox-backup.service'
+                . ' proxmox-backup-proxy.service',
             '--',
         ],
         'with systemd, leil-mount runs in a scope of its own',
@@ -868,7 +869,8 @@ EOF
             "--quiet --collect --scope --unit=$unit"
                 . " --description=LeilFS mount of Proxmox VE storage 'five' on $path"
                 . " --property=After=network-online.target remote-fs-pre.target"
-                . " --property=Before=pve-guests.service pve-ha-lrm.service"
+                . " --property=Before=pve-guests.service pve-ha-lrm.service proxmox-backup.service"
+                . " proxmox-backup-proxy.service"
                 . " -- $tmp/usr-bin/leil-mount $mount_line",
         ],
         'leil-mount was started through systemd-run, in a scope named after the mount point',
@@ -2067,7 +2069,7 @@ EOF
 
     ($status, $output) = $run->('status', 'a;b');
     is_deeply([$status, $output], [2, "'a;b' is not the ID of a storage\n"], 'something that is not an ID is refused');
-    my $usage = "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs remount <storage>\n       pve-leilfs help\n";
+    my $usage = "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs remount <storage>\n       pve-leilfs servers [--fix]\n       pve-leilfs help\n";
     ($status, $output) = $run->('unmount', 'cmd');
     is_deeply([$status, $output], [2, $usage], 'there is no other command');
     ($status, $output) = $run->();
@@ -2091,6 +2093,10 @@ EOF
     is_deeply([$status, $output], [2, $usage], 'remount needs a storage');
     ($status, $output) = $run->('remount', 'cmd', 'away');
     is_deeply([$status, $output], [2, $usage], '... and takes one only');
+    for my $args (['--fix', 'x'], ['cmd'], ['--Fix']) {
+        ($status, $output) = $run->('servers', @$args);
+        is_deeply([$status, $output], [2, $usage], "servers does not take '@$args'");
+    }
 
     write_file("$tmp/no-cfs", '');
     ($status, $output) = $run->('status');

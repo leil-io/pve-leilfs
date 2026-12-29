@@ -21,19 +21,21 @@ pve-leilfs.8: scripts/pve-leilfs debian/changelog
 
 .PHONY: install
 install: all
-	install -d $(PLUGINDIR) $(JSDIR) $(HELPERDIR) $(SBINDIR) $(MAN8DIR)
+	install -d $(PLUGINDIR)/LeilFSPlugin $(JSDIR) $(HELPERDIR) $(SBINDIR) $(MAN8DIR)
 	install -m 0644 src/PVE/Storage/Custom/LeilFSPlugin.pm $(PLUGINDIR)/
+	install -m 0644 src/PVE/Storage/Custom/LeilFSPlugin/Servers.pm $(PLUGINDIR)/LeilFSPlugin/
 	install -m 0644 www/leilfs-storage.js $(JSDIR)/
 	install -m 0755 scripts/webui-hook scripts/cleanup-mounts $(HELPERDIR)/
 	install -m 0755 scripts/pve-leilfs $(SBINDIR)/
 	install -m 0644 pve-leilfs.8 $(MAN8DIR)/
 
-# t/plugin.t and t/api.t need the Perl modules of Proxmox VE and t/webform.js
-# needs Node.js. Each is skipped where its requirement is missing.
+# t/plugin.t, t/servers.t and t/api.t need the Perl modules of Proxmox VE and
+# t/webform.js needs Node.js. Each is skipped where its requirement is missing.
 .PHONY: check
 check:
 	perl t/webui-hook.t
 	perl t/plugin.t
+	perl t/servers.t
 	perl t/api.t
 	if command -v node >/dev/null; then node t/webform.js; else echo "t/webform.js skipped: no node"; fi
 
