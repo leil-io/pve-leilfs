@@ -44,10 +44,10 @@ if (
 # Reports the servers of LeilFS on this node, if there are any. Returns those
 # whose order is not right and can be set.
 sub report_servers {
-    my @wrong;
+    my ($servers) = @_;
 
-    my $servers = PVE::Storage::Custom::LeilFSPlugin::Servers::find();
     return if !@$servers;
+    my @wrong;
 
     print "LeilFS servers on node " . PVE::INotify::nodename() . ":\n";
     for my $server (@$servers) {
@@ -90,7 +90,12 @@ sub report_servers {
 }
 
 if ($command eq 'servers') {
-    my @wrong = report_servers();
+    my $servers = PVE::Storage::Custom::LeilFSPlugin::Servers::find();
+    if (!@$servers) {
+        print "no servers of LeilFS run on this node\n";
+        exit(0);
+    }
+    my @wrong = report_servers($servers);
     if (!$fix) {
         print "Run 'pve-leilfs servers --fix' to set the order.\n" if @wrong;
         exit(@wrong ? 1 : 0);
@@ -166,7 +171,7 @@ my @storeids = @ARGV;
 my $all = !@ARGV;
 if (!@storeids) {
     print "no storage of type '" . $plugin->type() . "' is configured\n";
-    report_servers();
+    report_servers(PVE::Storage::Custom::LeilFSPlugin::Servers::find());
     exit(0);
 }
 
@@ -194,7 +199,7 @@ for my $storeid (@storeids) {
     }
 }
 
-if ($all && report_servers()) {
+if ($all && report_servers(PVE::Storage::Custom::LeilFSPlugin::Servers::find())) {
     print "Run 'pve-leilfs servers --fix' to set the order.\n";
 }
 
