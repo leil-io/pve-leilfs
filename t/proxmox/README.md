@@ -48,7 +48,7 @@ replace the tests on a real cluster in [TESTING.md](../../TESTING.md).
 Known differences:
 
 - "volume-chain snapshots" is not tested: the plugin has snapshots of its own.
-- On some machines Proxmox VE cannot read the state of a container inside of
-  a container. "container rootdir" then fails at "CT is running", for every
-  storage type. The scenario "container: snapshot, rollback, clean file
-  system" covers containers in that case.
+- On one machine, which has an old layout of cgroups (version 1), Proxmox VE
+  could not read the state of a container inside of a container. "container
+  rootdir" then fails at "CT is running", for every storage type. The scenario
+  "container: snapshot, rollback, clean file system" covers containers there.

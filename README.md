@@ -632,11 +632,10 @@ to G10 of [TESTING.md](TESTING.md) check them:
 **State of version 0.3.0:** its automated tests pass on the storage API
 versions 12 to 17. On Proxmox VE 9.3.1 with LeilFS 5.13.0, two nodes in
 containers on one machine, it passes its own tests in
-[t/proxmox](t/proxmox/README.md) and the storage plugin tests of Proxmox VE,
-except for one check that fails there for every storage type. It has not run
-on a cluster of real servers yet: the tests in [TESTING.md](TESTING.md) are
-open. Until they have passed, treat the package as a preview, and
-`lfssnapshots` as experimental.
+[t/proxmox](t/proxmox/README.md) and the storage plugin tests of Proxmox VE.
+It has not run on a cluster of real servers yet: the tests in
+[TESTING.md](TESTING.md) are open. Until they have passed, treat the package
+as a preview, and `lfssnapshots` as experimental.
 
 Releases are built on Debian 13 (trixie) with `make deb`. Every file carries
 an SPDX license line and the copyright line of Leil Storage OÜ; keep both in
