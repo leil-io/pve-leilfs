@@ -137,6 +137,22 @@ sub option_is_refused {
     return $REFUSED_OPTIONS{$name} || $name =~ $REFUSED_PREFIXED_RE ? 1 : 0;
 }
 
+# Options that are only for lines of /etc/fstab. mount(8) and systemd read
+# them there and keep them from the program that mounts. leil-mount does not
+# know them and does not mount with them, so a storage that has one goes
+# offline with the next mount, long after somebody has set the option. All
+# options whose name starts with 'x-' are of this kind too.
+my %FSTAB_OPTIONS = map { $_ => 1 } qw(
+    _netdev auto bg comment defaults fail fg group noauto nofail nouser owner user users
+);
+
+sub option_is_for_fstab {
+    my ($name) = @_;
+
+    $name = lc($name);
+    return $FSTAB_OPTIONS{$name} || $name =~ m/^x-/ ? 1 : 0;
+}
+
 # These options carry the password of the master: 'sfspassword' and
 # 'sfsmd5pass', under any prefix that ends in 'fs' or without one. Not every
 # option whose name ends that way does: 'sfsdonotrememberpassword' is a switch.
@@ -343,7 +359,7 @@ sub parse_options {
             $invalid->("it has an empty option") if $option eq '';
             $invalid->(
                 "'" . printable_options($option) . "' is not of the form 'name' or 'name=value'")
-                if $option !~ m/^$OPTION_RE\z/;
+                if $option !~ m/^$OPTION_RE\z/ && lc($option) ne '_netdev';
             push @options, $option;
         }
     }
@@ -353,7 +369,8 @@ sub parse_options {
     return @options;
 }
 
-# Like parse_options(), and dies if one of the options is refused.
+# Like parse_options(), and dies if one of the options is refused, or is one
+# that leil-mount cannot know.
 sub assert_valid_options {
     my ($value) = @_;
 
@@ -367,6 +384,13 @@ sub assert_valid_options {
             . join(', ', sort keys %REFUSED_OPTIONS)
             . ", in upper or lower case)\n"
             if option_is_refused($name);
+
+        die "lfsoptions '"
+            . printable_options($value)
+            . "' is not valid: '$name' is an option for /etc/fstab, which leil-mount does not know."
+            . " Leave it out: Proxmox VE mounts the storage by itself, and a node also starts"
+            . " without it\n"
+            if option_is_for_fstab($name);
     }
 
     return @options;
@@ -1222,7 +1246,8 @@ sub properties {
             description => "Comma-separated list of options for leil-mount, each of the"
                 . " form 'name' or 'name=value'. Every option is passed with its own '-o'."
                 . " Not allowed are "
-                . join(', ', sort keys %REFUSED_OPTIONS) . ".",
+                . join(', ', sort keys %REFUSED_OPTIONS)
+                . ", and options that are only for /etc/fstab, such as nofail.",
             type => 'string',
         },
         lfsgoal => {

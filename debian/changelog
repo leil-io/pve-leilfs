@@ -31,6 +31,9 @@ libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
   * A password among the mount options (sfspassword, sfsmd5pass) is refused
     when a storage is added or changed. A storage that has one keeps
     working, with a warning.
+  * Refuse mount options that are only for /etc/fstab, such as nofail,
+    defaults and _netdev, when a storage is added or changed. leil-mount does
+    not mount with them, so the storage went offline with the next mount.
   * Web interface: fields for the password, with a box to remove it, and,
     as advanced settings, for goal, trash time, quota and snapshots.
   * Ship the user guide, docs/USER-GUIDE.md.

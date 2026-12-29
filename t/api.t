@@ -257,7 +257,7 @@ for my $fixed ([path => '/mnt/other'], [lfssubfolder => '/x']) {
     ($res, $err) = call('update', { storage => 's1', $fixed->@* });
     isnt($err, '', "update refuses to change $fixed->[0]");
 }
-for my $options ('a;b', 'DEBUG', 'ro,nonempty', 'SfsPort=1') {
+for my $options ('a;b', 'DEBUG', 'ro,nonempty', 'SfsPort=1', 'nofail', 'ro,_netdev') {
     ($res, $err) = call('update', { storage => 's1', lfsoptions => $options });
     like($err, qr/lfsoptions '\Q$options\E' is not valid/, "update refuses lfsoptions '$options'");
 }

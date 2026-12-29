@@ -87,6 +87,7 @@ refuse "an empty option" --lfsmaster "$master" --lfsoptions 'ro,,x'
 refuse "the option nonempty" --lfsmaster "$master" --lfsoptions 'ro,nonempty'
 refuse "the option DEBUG" --lfsmaster "$master" --lfsoptions 'DEBUG'
 refuse "the option sfsdelayedinit" --lfsmaster "$master" --lfsoptions 'ro,sfsdelayedinit'
+refuse "the /etc/fstab option nofail" --lfsmaster "$master" --lfsoptions 'nofail'
 refuse "the option AskPassword" --lfsmaster "$master" --lfsoptions 'AskPassword'
 refuse "a subfolder with '..'" --lfsmaster "$master" --lfssubfolder '/a/../b'
 refuse "a system directory as mount point" --lfsmaster "$master" --path /etc/leilfs

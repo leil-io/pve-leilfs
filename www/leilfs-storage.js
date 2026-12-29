@@ -51,6 +51,10 @@
     // ... and the ones that start with 'sfs', under any other prefix that ends in 'fs'
     const REFUSED_PREFIXED_RE =
         /^[a-z]*fs(?:askpassword|cfgfile|debug|delayedinit|meta|master|port|subfolder)$/;
+    // Options that only mount and systemd know, for lines of /etc/fstab.
+    // leil-mount does not mount with them.
+    const FSTAB_OPTION_RE =
+        /^(?:_netdev|auto|bg|comment|defaults|fail|fg|group|noauto|nofail|nouser|owner|user|users|x-.*)$/;
     // The options that carry the password. Not every option whose name ends
     // that way does: sfsdonotrememberpassword is a switch.
     const PASSWORD_OPTION_RE = /^(?:[a-z]*fs)?(?:password|md5pass)$/;
@@ -103,12 +107,15 @@
             }
             afterFlag = false;
             for (const option of word.split(',')) {
-                if (!OPTION_RE.test(option)) {
+                if (!OPTION_RE.test(option) && option.toLowerCase() !== '_netdev') {
                     return syntax;
                 }
-                // the pattern above leaves nothing in the name that needs encoding
+                // the line above leaves nothing in the name that needs encoding
                 let name = option.split('=')[0];
                 let lower = name.toLowerCase();
+                if (FSTAB_OPTION_RE.test(lower)) {
+                    return gettext('Leave out this option, it is only for /etc/fstab') + ': ' + name;
+                }
                 if (REFUSED_OPTIONS.includes(lower) || REFUSED_PREFIXED_RE.test(lower)) {
                     return gettext('This mount option is not allowed') + ': ' + name;
                 }

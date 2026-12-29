@@ -248,6 +248,21 @@ for (const value of [
     let result = add.byName.lfsoptions.validator(value);
     assert.match(result, /^Use the field Password for the password, not a mount option: \w+$/, `the password is refused as mount option: ${value}`);
 }
+for (const [value, name] of [
+    ...['_netdev', 'auto', 'bg', 'defaults', 'fail', 'fg', 'group', 'noauto', 'nofail', 'nouser', 'owner', 'user',
+        'users', 'x-systemd.automount', 'x-gvfs-show', 'NoFail'].map((word) => [word, word]),
+    ['comment=x', 'comment'], ['ro, nofail', 'nofail'], ['-o ro -o _netdev', '_netdev'],
+]) {
+    assert.strictEqual(
+        add.byName.lfsoptions.validator(value),
+        `Leave out this option, it is only for /etc/fstab: ${name}`,
+        `an option of /etc/fstab is refused: ${value}`,
+    );
+}
+for (const value of ['user_id=0', 'autoconf', 'xattr', 'sfsioretries=120', 'noatime']) {
+    assert.strictEqual(add.byName.lfsoptions.validator(value), true, `${value} is not one of them`);
+}
+assert.notStrictEqual(add.byName.lfsoptions.validator('_other'), true, 'no other option can start with _');
 for (const [name, { good, bad, refused }] of Object.entries(values)) {
     let field = add.byName[name];
     for (const value of good) {

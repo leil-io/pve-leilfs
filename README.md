@@ -177,6 +177,14 @@ names:
 | `sfsdelayedinit` | It lets `leil-mount` return before it has reached the master, so that a storage looks mounted while it cannot be used. |
 | `askpassword` | It makes `leil-mount` ask for a password on a terminal, which it does not have here. Use `password`. |
 
+Options that are only for lines of `/etc/fstab` are refused as well:
+`_netdev`, `auto`, `bg`, `comment`, `defaults`, `fail`, `fg`, `group`,
+`noauto`, `nofail`, `nouser`, `owner`, `user`, `users`, and all that start
+with `x-`. `leil-mount` does not know them and does not mount with them. The
+storage would go offline with the next mount, for example after a reboot. None
+of them is needed: Proxmox VE mounts the storage by itself, and a node also
+starts when LeilFS is away.
+
 The options of the table that start with `sfs`, and `askpassword`, are also
 refused under any other prefix that ends in `fs`, should a client accept them
 under one.

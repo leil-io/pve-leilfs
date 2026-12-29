@@ -254,6 +254,17 @@ when the node starts. Without it, and with disks that have the option `nofail`
 in `/etc/fstab`, the chunkserver can start first, find empty folders, and
 report the data of those disks as missing.
 
+If one of these disks is dead or missing when the node starts, its chunkserver
+does not start at all. That is on purpose: it must not write into the empty
+folder where the disk should be. To start it with the other disks, take the
+disk out of the list of disks of the chunkserver and out of the line
+`RequiresMountsFor`, then start the service. LeilFS makes the missing copies
+again from the other servers, if the goal allows it.
+
+`nofail` belongs into the lines of these disks in `/etc/fstab`, if you want the
+node to start without them. It does not belong into the settings of the
+storage, see [Mount options](#mount-options).
+
 A node that stops takes its LeilFS servers with it. With several nodes, use a
 goal that allows the loss of one.
 
@@ -318,6 +329,11 @@ Do not raise `sfsdirentrycacheto` for a storage with guest disks: another node
 would then see the result of a rollback later. A few options are refused,
 because the plugin sets them itself or cannot work with them; the README lists
 them.
+
+Do not copy a line from `/etc/fstab` into this field. Words such as `nofail`,
+`defaults`, `noauto` or `_netdev` are only for that file. LeilFS does not mount
+with them, so the plugin refuses them. You do not need them here: Proxmox VE
+mounts the storage by itself, and a node also starts when LeilFS is away.
 
 **Password.** If the export on the master has a password, enter it in the
 field Password of the form, or run `pvesm set leil1 --password`, which asks
@@ -445,6 +461,7 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Storage inactive, log says `storage 'leil1' is not online` | The node cannot reach the master on its port. | Check the master, the network and firewalls with `nc -zv <master> <port>`. Nothing needs to be done on the nodes when it is back. Guests that run wait for it, but not forever: see [After the master was away](#master-away). |
 | Log says `unable to mount storage 'leil1' on ...` followed by text of `leil-mount` | `leil-mount` refused. | The text says why: often the export on the master does not allow this node or this folder. |
 | Log says `... is not valid` or `the mount option '...' is not allowed` | A setting of the storage is one the plugin does not accept. | Correct it: Edit in the web interface, or `pvesm set`. |
+| Storage inactive after a reboot, log says `'nofail' is an option for /etc/fstab` (or another word) | An earlier version of the plugin accepted the word. LeilFS does not mount with it. | Take it out: `pvesm set leil1 --delete lfsoptions`, or with `--lfsoptions <the other options>` if there are more. The storage is mounted within about 10 seconds. |
 | Guests on one node report I/O errors, and the log says `the process of the mount on ... was gone ("Transport endpoint is not connected"), mounting the storage again` | The mount process on this node died. The plugin has mounted the storage again, but guests that were running still hold the dead files. | Stop and start those guests (a reboot from inside the guest is not enough). New guests can start right away. Keep the log of the node for Leil Storage: `journalctl -b > node.log`. |
 | Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options. The node keeps its mount with the earlier ones. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
 | Editing a storage is refused with `the mount option 'sfspassword' is not accepted` | The storage has the password of the master among its mount options, from an earlier version. | Enter the password in the field Password and remove it from Mount Options, both before you save. On the command line: `pvesm set leil1 --password --lfsoptions <the other options>`. |

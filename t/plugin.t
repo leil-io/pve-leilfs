@@ -365,6 +365,10 @@ my %values = (
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
             'sfsmeta ro', 'a=1 subtype=b',
+            # words for lines of /etc/fstab, with which leil-mount does not mount
+            '_netdev', 'auto', 'bg', 'comment=x', 'defaults', 'fail', 'fg', 'group', 'noauto', 'nofail',
+            'nouser', 'owner', 'user', 'users', 'x-systemd.automount', 'x-gvfs-show', 'x-systemd.requires=a',
+            'NoFail', 'X-mount.mkdir', 'ro,nofail', 'ro, _NetDev', '-o ro -o nofail', 'nofail ro',
         ],
     },
 );
@@ -427,6 +431,19 @@ for my $key (sort keys %values) {
 ok(!eval { $class->can('assert_valid_options')->('ro, NonEmpty'); 1 }, 'a refused option');
 like($@, qr/^lfsoptions 'ro, NonEmpty' is not valid: the mount option 'NonEmpty' is not allowed \(not allowed are askpassword, debug, fsname, nonempty, sfscfgfile, sfsdebug, sfsdelayedinit, sfsmaster, sfsmeta, sfsport, sfssubfolder, subtype, in upper or lower case\)$/,
     'is named in the error, with the list of refused options');
+
+# A word for /etc/fstab is named too, and the message says what to do
+for my $case (['nofail', 'nofail'], ['ro, NoFail', 'NoFail'], ['_netdev,ro', '_netdev'], ['x-systemd.automount', 'x-systemd.automount']) {
+    my ($options, $name) = $case->@*;
+    ok(!eval { $class->can('assert_valid_options')->($options); 1 }, "the /etc/fstab option in '$options'");
+    is($@, "lfsoptions '$options' is not valid: '$name' is an option for /etc/fstab, which leil-mount does not know."
+        . " Leave it out: Proxmox VE mounts the storage by itself, and a node also starts without it\n",
+        'is named in the error, with what to do');
+}
+# Options that only look like one of them stay as they are
+ok(eval { $class->can('assert_valid_options')->($_); 1 }, "'$_' is not taken for an option of /etc/fstab")
+    for qw(ro noatime noexec sync async allow_other user_id=0 autoconf xattr sfsioretries=120);
+ok(!eval { $class->can('assert_valid_options')->('_other'); 1 }, 'no other option can start with _');
 
 # Every form of the options gives the same clean list
 my $parse_options = $class->can('parse_options');
@@ -1110,6 +1127,12 @@ for my $option (qw(sfscfgfile=/etc/passwd SfsCfgFile=/tmp/x askpassword AskPassw
         '... by name');
     ok(!eval { $class->on_update_hook('opt', { lfsoptions => $option }); 1 }, "update: also");
 }
+ok(!eval { $class->on_add_hook('opt', settings_of('opt', lfsoptions => 'nofail')); 1 }, 'add: nofail is refused');
+ok(!eval { $class->on_update_hook('opt', { lfsoptions => 'nofail' }); 1 }, 'update: also');
+ok(!eval { $class->activate_storage('opt', settings_of('opt', lfsoptions => 'nofail'), {}); 1 },
+    'a storage that has nofail from an earlier version is not mounted');
+like($@, qr/^unable to mount storage 'opt': lfsoptions 'nofail' is not valid: 'nofail' is an option for \/etc\/fstab, .* Leave it out: /,
+    '... and the log says what to do');
 ok(!eval { $class->activate_storage('opt', settings_of('opt', lfsoptions => 'sfscfgfile=/root/x'), {}); 1 },
     'a storage that has such an option from an earlier version is not mounted');
 like($@, qr/^unable to mount storage 'opt': lfsoptions 'sfscfgfile=\/root\/x' is not valid: the mount option 'sfscfgfile' is not allowed/,
