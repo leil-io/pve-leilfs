@@ -1498,6 +1498,29 @@ my sub note_try {
 
 my $quota_cache = {};
 
+# Asks LeilFS for the quota, see directory_quota().
+my sub read_quota {
+    my ($path, $purpose) = @_;
+
+    my @lines = run_leil($purpose, QUOTA_TIMEOUT, 'repquota', '-n', '-a', $path);
+
+    # The tool prints the path without symbolic links, with a '/' at the
+    # end if a subfolder is mounted.
+    my $parent = Cwd::realpath(File::Basename::dirname($path)) // '';
+    my $real = ($parent eq '/' ? '' : $parent) . '/' . File::Basename::basename($path);
+
+    for my $line (@lines) {
+        next if $line !~ m{^\s*Directory\s+(?:\Q$path\E|\Q$real\E)/?\s+(\S.*?)\s*\z};
+        # a limit that is not set can be 0 or '-'
+        die "the output of 'leil repquota' was not understood: '" . printable($line) . "'\n"
+            if $1 !~ m/^[+-]{2}\s+(\d+)\s+(?:\d+|-)\s+(\d+|-)\s+\d+\s+(?:\d+|-)\s+(?:\d+|-)\z/;
+        my ($used, $hard) = ($1 + 0, $2 eq '-' ? 0 : $2 + 0);
+        return $hard > 0 ? { used => $used, hard => $hard } : undef;
+    }
+
+    return undef;
+}
+
 =head3 directory_quota
 
     my $quota = PVE::Storage::Custom::LeilFSPlugin::directory_quota($path);
@@ -1528,29 +1551,7 @@ sub directory_quota {
         return $cached->{quota};
     }
 
-    my $quota = eval {
-        my @lines = run_leil(
-            'to read the quota of the storage (lfsquota)',
-            QUOTA_TIMEOUT, 'repquota', '-n', '-a', $path,
-        );
-
-        # The tool prints the path without symbolic links, with a '/' at the
-        # end if a subfolder is mounted.
-        my $parent = Cwd::realpath(File::Basename::dirname($path)) // '';
-        my $real = ($parent eq '/' ? '' : $parent) . '/' . File::Basename::basename($path);
-
-        my $found;
-        for my $line (@lines) {
-            next if $line !~ m{^\s*Directory\s+(?:\Q$path\E|\Q$real\E)/?\s+(\S.*?)\s*\z};
-            # a limit that is not set can be 0 or '-'
-            die "the output of 'leil repquota' was not understood: '" . printable($line) . "'\n"
-                if $1 !~ m/^[+-]{2}\s+(\d+)\s+(?:\d+|-)\s+(\d+|-)\s+\d+\s+(?:\d+|-)\s+(?:\d+|-)\z/;
-            $found = { used => $1 + 0, hard => $2 eq '-' ? 0 : $2 + 0 };
-            last;
-        }
-
-        $found && $found->{hard} > 0 ? $found : undef;
-    };
+    my $quota = eval { read_quota($path, 'to read the quota of the storage (lfsquota)') };
     my $err = $@;
 
     $quota_cache->{$path} = { time => $now, quota => $quota, error => $err || undef };
@@ -2089,6 +2090,9 @@ sub get_import_metadata {
 # volume_snapshot_needs_fsfreeze()) while the snapshots of its volumes are
 # made.
 #
+# LeilFS counts a copy with its full size in the quota of the folder, see
+# assert_quota_for_copy().
+#
 # Taking snapshots and cloning needs the setting. Removing a snapshot, rolling
 # back to it and reading it work whenever the file is there, so that switching
 # the setting off leaves no snapshot behind that cannot be removed.
@@ -2169,6 +2173,47 @@ my sub copy_file {
     return;
 }
 
+# Dies if a copy of the image $source would bring the folder of the storage over
+# its hard quota.
+#
+# LeilFS counts the copy with its full size, but 'leil makesnapshot' only checks
+# that the folder is not over its quota before the copy. After the copy, a write
+# to the original or to the copy needs space of its own, also in a place that
+# has data already, and LeilFS refuses that in a folder that is over its quota.
+# A guest that could write until then would get write errors.
+#
+# A rollback is not checked: it replaces the image, so what the folder uses does
+# not grow, other than for the moment between the copy and the rename.
+my sub assert_quota_for_copy {
+    my ($scfg, $storeid, $source) = @_;
+
+    my ($quota, $size) = eval {
+        my $quota = read_quota($scfg->{path}, $SNAPSHOT_PURPOSE) // return;
+
+        # What LeilFS counts for the image: the parts that hold data, which can
+        # be much less than the length of the file.
+        my ($size) = map { m/^\s*size:\s+(\d+)\s*\z/ ? $1 + 0 : () }
+            run_leil($SNAPSHOT_PURPOSE, QUOTA_TIMEOUT, 'dirinfo', $source);
+        die "the output of 'leil dirinfo' was not understood\n" if !defined($size);
+
+        return ($quota, $size);
+    };
+    if (my $err = $@) {
+        chomp $err;
+        warn "storage '$storeid': making a copy of '$source' without checking the quota of the"
+            . " folder - $err\n";
+        return;
+    }
+    return if !$quota || $quota->{used} + $size <= $quota->{hard};
+
+    my $mib = sub { return sprintf('%.0f MiB', $_[0] / (1024 * 1024)) };
+    die "storage '$storeid': the quota of the folder has no room for a copy of"
+        . " '" . File::Basename::basename($source) . "'. "
+        . $mib->($quota->{used}) . ' of ' . $mib->($quota->{hard}) . ' are used, and LeilFS counts'
+        . ' the copy with ' . $mib->($size) . '. Above the quota, guests on this storage would get'
+        . " write errors. Remove snapshots or disks, or raise the quota.\n";
+}
+
 sub filesystem_path {
     my ($class, $scfg, $volname, $snapname) = @_;
 
@@ -2225,6 +2270,7 @@ sub volume_snapshot {
     die "snapshot '$snap' of '$storeid:$volname' exists already\n" if -e $file || -l $file;
 
     remove_unfinished_copies($path);
+    assert_quota_for_copy($scfg, $storeid, $path);
     copy_file($path, $file);
 
     return undef;
@@ -2306,6 +2352,9 @@ sub clone_image {
     die "clone_image only works on base images\n" if !$is_base;
     die "clone_image: '$vmid' is not the ID of a guest\n" if $vmid !~ m/^[1-9][0-9]{2,8}\z/;
 
+    my $source = $class->SUPER::filesystem_path($scfg, $volname);
+    assert_quota_for_copy($scfg, $storeid, $source);
+
     my $imagedir = $class->get_subdir($scfg, 'images') . "/$vmid";
     File::Path::make_path($imagedir);
 
@@ -2315,7 +2364,6 @@ sub clone_image {
     # to it, and the base image can be removed while the clone exists.
     my $newvol = "$vmid/$name";
 
-    my $source = $class->SUPER::filesystem_path($scfg, $volname);
     my $target = $class->SUPER::filesystem_path($scfg, $newvol);
 
     copy_file($source, $target);

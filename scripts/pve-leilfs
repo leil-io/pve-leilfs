@@ -83,7 +83,11 @@ sub report_servers {
         $line->('WARN', "$role ($name): $_ can be unmounted while it runs, and it can start"
                 . " without it")
             for $problems->{disks}->@*;
-        push @wrong, $server if $problems->{order} || $problems->{disks}->@*;
+        $line->('WARN', "$role ($name): RequiresMountsFor stops all of it when $_ fails. Take this"
+                . " disk out of that line, 'systemctl cat $name' shows the file")
+            for $problems->{required}->@*;
+        push @wrong, $server
+            if $problems->{order} || $problems->{disks}->@* || $problems->{required}->@*;
     }
 
     return @wrong;
@@ -307,8 +311,8 @@ daemon-reload>.
 
 The setting also names the disks that the server uses at that moment, and the
 service does not start anymore if one of them is missing: a chunkserver must
-not write into the empty folder where a disk should be. Run the command while
-all disks are mounted. Run it again after disks were added. After a disk was
+not write into the empty folder where a disk should be. A disk that fails while
+the server runs does not stop it. Run the command while all disks are mounted. Run it again after disks were added. After a disk was
 taken out for good, delete the file and run it again.
 
 Servers that run in containers are reported, but not changed: set the order

@@ -143,6 +143,46 @@ cmp -n $((64 * 1024 * 1024)) /root/pattern "$D"
 END
 }
 
+# A copy counts with its full size, and LeilFS refuses all writes to a folder
+# that is over its quota. A snapshot must not bring a running guest there.
+t_quota_snapshot() {
+    sh_on_node <<'END'
+R=/mnt/leil-root; mkdir -p $R; mountpoint -q $R || leil-mount -H leil-master $R >/dev/null 2>&1
+mkdir -p $R/small; leil setgoal 1 $R/small >/dev/null; leil setquota -d 0 $((1000 * 1024 * 1024)) 0 0 $R/small
+trap 'set +e; for i in 818 817 816; do qm stop $i; qm destroy $i --purge; done >/dev/null 2>&1; pvesm remove small; umount /mnt/pve/small 2>/dev/null; leil setquota -d 0 0 0 0 $R/small' EXIT
+pvesm add leilfs small --lfsmaster leil-master --lfssubfolder /small --lfssnapshots 1 --content images --nodes node1
+qm create 816 --memory 64 --scsihw virtio-scsi-single --scsi0 small:1 --scsi1 small:1 >/dev/null
+I=/mnt/pve/small/images
+for d in 0 1; do dd if=/dev/urandom of=$I/816/vm-816-disk-$d.raw bs=1M count=256 conv=notrunc,fsync status=none; done
+writes() { dd if=/dev/urandom of=$I/816/vm-816-disk-$1.raw bs=1M count=4 seek=70 conv=notrunc,fsync status=none; }
+qm start 816 >/dev/null
+
+# 512 of 1000 MiB are used: the copy of the first disk fits, the second does not
+if qm snapshot 816 s1 >/tmp/out 2>&1; then echo 'the snapshot was not refused'; leil repquota -a /mnt/pve/small; exit 1; fi
+grep -q "has no room for a copy of 'vm-816-disk-1.raw'" /tmp/out || { cat /tmp/out; exit 1; }
+[ "$(ls $I/816)" = $'vm-816-disk-0.raw\nvm-816-disk-1.raw' ] || { ls $I/816; exit 1; }
+[ "$(qm listsnapshot 816 | wc -l)" = 1 ] || { qm listsnapshot 816; exit 1; }
+qm status 816 --verbose | grep -q 'qmpstatus: running' || { echo 'the guest does not run anymore'; exit 1; }
+writes 0; writes 1
+
+# with room for both
+leil setquota -d 0 $((1100 * 1024 * 1024)) 0 0 $R/small
+qm snapshot 816 s1 >/dev/null; writes 0; writes 1
+qm stop 816 >/dev/null; qm rollback 816 s1 >/dev/null; writes 0; writes 1; qm delsnapshot 816 s1 >/dev/null
+
+# linked clones
+qm create 817 --memory 64 --scsihw virtio-scsi-single --scsi0 small:1 >/dev/null
+dd if=/dev/urandom of=$I/817/vm-817-disk-0.raw bs=1M count=256 conv=notrunc,fsync status=none
+qm template 817 >/dev/null
+qm clone 817 818 >/dev/null; qm destroy 818 --purge >/dev/null
+leil setquota -d 0 $((1000 * 1024 * 1024)) 0 0 $R/small
+if qm clone 817 818 >/tmp/out 2>&1; then echo 'the clone was not refused'; exit 1; fi
+grep -q "has no room for a copy of 'base-817-disk-0.raw'" /tmp/out || { cat /tmp/out; exit 1; }
+[ ! -e $I/818 ] || { ls $I/818; exit 1; }
+writes 0; writes 1
+END
+}
+
 # --- raw snapshots and clones
 
 t_rollback() {
@@ -404,7 +444,16 @@ rm -rf /etc/systemd/system/test-*.service.d; systemctl daemon-reload
 ! pve-leilfs servers > /tmp/servers; grep -c WARN /tmp/servers | grep -qx 3
 pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
 pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
+# the line that stops all of the chunkserver with one disk is reported
+printf '[Unit]\nRequiresMountsFor=/mnt/hdd1\n' > /etc/systemd/system/test-chunkserver.service.d/old.conf; systemctl daemon-reload
+! pve-leilfs servers > /tmp/servers; grep -q 'RequiresMountsFor stops all of it when /mnt/hdd1 fails' /tmp/servers
+rm /etc/systemd/system/test-chunkserver.service.d/old.conf; systemctl daemon-reload
 pve-leilfs status leil1 | grep -q 'LeilFS servers' && exit 1
+# a disk that goes away does not stop the server, and it does not start without it
+systemctl stop mnt-hdd1.mount || true; umount -l /mnt/hdd1 2>/dev/null || true; sleep 1; systemctl is-active test-chunkserver
+systemctl stop test-chunkserver; mv /srv/disk1 /srv/disk1.away
+if systemctl start test-chunkserver 2>/dev/null; then echo 'the chunkserver starts without its disk'; mv /srv/disk1.away /srv/disk1; exit 1; fi
+mv /srv/disk1.away /srv/disk1; systemctl start test-chunkserver; mountpoint -q /mnt/hdd1; sleep 3
 mkdir -p /mnt/t; leil-mount -H localhost /mnt/t >/dev/null 2>&1; mkdir -p /mnt/t/pve; umount /mnt/t
 pvesm add leilfs own --lfsmaster localhost --lfssubfolder /pve --nodes node2 --content images
 qm create 811 --memory 64 --scsihw virtio-scsi-single --scsi0 own:1 --onboot 1 --startup down=10 >/dev/null; qm start 811 >/dev/null
@@ -445,6 +494,7 @@ check "password: a wrong one is refused, the right one is not shown" t_password
 check "goal and trash time reach the folders and new files" t_goal
 check "quota of the subfolder is the size of the storage" t_quota
 check "a full quota stops writes, and nothing else" t_quota_full
+check "a snapshot or clone that would exceed the quota is refused" t_quota_snapshot
 check "snapshot, rollback and writes right after it, five times" t_rollback
 check "ten snapshots, deleted and rolled back in any order" t_many_snapshots
 check "linked clones of a template with two disks" t_linked_clone

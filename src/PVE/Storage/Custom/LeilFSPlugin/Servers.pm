@@ -145,13 +145,48 @@ my sub unit_property {
     return split(' ', $value);
 }
 
+# Returns the mount points without which the unit does not start, as the keys of
+# a hash. 'systemctl show' cannot print them.
+my sub asserted_mount_points {
+    my ($unit) = @_;
+
+    my %found;
+    PVE::Tools::run_command(
+        [$SYSTEMCTL, 'cat', '--', $unit],
+        timeout => 5,
+        errmsg => "systemctl cat '$unit' failed",
+        outfunc => sub {
+            $found{$1} = 1 if $_[0] =~ m/^\s*AssertPathIsMountPoint\s*=\s*(\/\S*?)\/?\s*\z/;
+        },
+        errfunc => sub { },
+    );
+
+    return %found;
+}
+
 =head3 check
 
     my $problems = PVE::Storage::Custom::LeilFSPlugin::Servers::check($server);
 
-Returns what is missing in the order of a server of the kind C<service>:
-C<order> is 1 if it is not stopped after the guests and the mounts, and
-C<disks> is the list of the mount points that can be unmounted while it runs.
+Returns what is wrong in the settings of a server of the kind C<service>:
+
+=over
+
+=item *
+
+C<order> is 1 if it is not stopped after the guests and the mounts
+
+=item *
+
+C<disks> is the list of the mount points that can be unmounted while it runs,
+or that it can start without
+
+=item *
+
+C<required> is the list of the mount points of a chunkserver that stop all of
+it when one of them fails, because of C<RequiresMountsFor>
+
+=back
 
 =cut
 
@@ -161,17 +196,24 @@ sub check {
     my $unit = $server->{name};
     my $order = (grep { $_ eq $TARGET } unit_property($unit, 'Before')) ? 0 : 1;
 
-    my %required = map { $_ => 1 } unit_property($unit, 'RequiresMountsFor');
-    my @disks;
+    my %requires = map { $_ => 1 } unit_property($unit, 'RequiresMountsFor');
+    my %wants = map { $_ => 1 } unit_property($unit, 'WantsMountsFor');
+    my %asserts = asserted_mount_points($unit);
+
+    my (@disks, @required);
     for my $disk ($server->{disks}->@*) {
-        next if grep { $_ eq $disk || index($_, "$disk/") == 0 } keys %required;
+        if (grep { $_ eq $disk || index($_, "$disk/") == 0 } keys %requires) {
+            push @required, $disk if $server->{role} eq 'chunkserver';
+            next;
+        }
+        next if $wants{$disk} && $asserts{$disk};
         # Without 'nofail' in /etc/fstab, a file system is mounted before and
         # unmounted after all normal services.
         next if grep { $_ eq 'local-fs.target' } unit_property($disk, 'Before');
         push @disks, $disk;
     }
 
-    return { order => $order, disks => \@disks };
+    return { order => $order, disks => \@disks, required => \@required };
 }
 
 # Returns the text of the setting for a server.
@@ -189,8 +231,11 @@ sub drop_in {
 Wants=$TARGET
 Before=$TARGET
 TEXT
-    $text .= "# Do not start without these file systems, and unmount them later.\n"
-        . 'RequiresMountsFor=' . join(' ', @disks) . "\n"
+    # Not RequiresMountsFor: with it, one disk that fails stops the server, which
+    # could go on with its other disks.
+    $text .= "# Unmount these file systems later, and do not start without them.\n"
+        . 'WantsMountsFor=' . join(' ', @disks) . "\n"
+        . join('', map { "AssertPathIsMountPoint=$_\n" } @disks)
         if @disks;
 
     return $text;

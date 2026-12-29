@@ -52,6 +52,7 @@ sub slurp {
 write_file("$tmp/systemctl", <<"SH", 0755);
 #!/bin/sh
 echo "\$*" >> "$tmp/calls"
+[ "\$1" = cat ] && exec cat "$tmp/show/cat:\$3"
 [ "\$1" = show ] || exit 0
 cat "$tmp/show/\${2#--property=}:\$(echo "\$5" | tr / -)" 2>/dev/null
 exit 0
@@ -115,30 +116,47 @@ my ($uraft) = grep { $_->{role} eq 'uraft' } @$servers;
 
 # check()
 my $check = $S->can('check');
+property($_->{name}, 'cat', '[Unit]') for $chunkserver, $uraft;
 is_deeply(
     $check->($chunkserver),
-    { order => 1, disks => ['/mnt/hd1', '/mnt/hd10', '/mnt/hd2/inner'] },
+    { order => 1, disks => ['/mnt/hd1', '/mnt/hd10', '/mnt/hd2/inner'], required => [] },
     'nothing is set',
 );
 property('leil-chunkserver.service', 'Before', 'shutdown.target remote-fs-pre.target.d multi-user.target');
-property('leil-chunkserver.service', 'RequiresMountsFor', '/mnt/hd1/data');
+property('leil-chunkserver.service', 'WantsMountsFor', '/mnt/hd2/inner /mnt/hd1');
+property('leil-chunkserver.service', 'cat', "[Unit]\nAssertPathIsMountPoint=/mnt/hd1/\n#AssertPathIsMountPoint=/mnt/hd2/inner\nAssertPathIsMountPoint=!/mnt/hd2/inner");
 property('/mnt/hd10', 'Before', 'umount.target local-fs.target');
 is_deeply(
     $check->($chunkserver),
-    { order => 1, disks => ['/mnt/hd2/inner'] },
-    'a disk is covered by a path on it, or because it has no nofail',
+    { order => 1, disks => ['/mnt/hd2/inner'], required => [] },
+    'a disk needs both lines, or has no nofail in /etc/fstab',
 );
 property('leil-chunkserver.service', 'Before', 'shutdown.target remote-fs-pre.target');
-property('leil-chunkserver.service', 'RequiresMountsFor', '/mnt/hd1 /mnt/hd2/inner');
-is_deeply($check->($chunkserver), { order => 0, disks => [] }, 'everything is set');
+property('leil-chunkserver.service', 'cat', "[Unit]\nAssertPathIsMountPoint=/mnt/hd1\nAssertPathIsMountPoint = /mnt/hd2/inner ");
+is_deeply($check->($chunkserver), { order => 0, disks => [], required => [] }, 'everything is set');
+property('leil-chunkserver.service', 'RequiresMountsFor', '/var/lib/leil /mnt/hd1/data');
+is_deeply(
+    $check->($chunkserver),
+    { order => 0, disks => [], required => ['/mnt/hd1'] },
+    'RequiresMountsFor on a disk of a chunkserver is reported',
+);
+property('some-master.service', 'Before', 'remote-fs-pre.target');
+property('some-master.service', 'cat', '[Unit]');
+property('some-master.service', 'RequiresMountsFor', '/var/lib/leil');
+is_deeply(
+    $check->((grep { $_->{name} eq 'some-master.service' } @$servers)[0]),
+    { order => 0, disks => [], required => [] },
+    '... but not for the data of a master, which cannot go on without it',
+);
 
 # drop_in() and fix()
 like(
     $S->can('drop_in')->($chunkserver),
-    qr/^\[Unit\]\nWants=remote-fs-pre\.target\nBefore=remote-fs-pre\.target\n(?:#.*\n)*RequiresMountsFor=\/mnt\/hd1 \/mnt\/hd10 \/mnt\/hd2\/inner\n\z/m,
+    qr/^\[Unit\]\nWants=remote-fs-pre\.target\nBefore=remote-fs-pre\.target\n(?:#.*\n)*WantsMountsFor=\/mnt\/hd1 \/mnt\/hd10 \/mnt\/hd2\/inner\nAssertPathIsMountPoint=\/mnt\/hd1\nAssertPathIsMountPoint=\/mnt\/hd10\nAssertPathIsMountPoint=\/mnt\/hd2\/inner\n\z/m,
     'the setting of a chunkserver',
 );
-unlike($S->can('drop_in')->($uraft), qr/RequiresMountsFor/, 'no line for disks without disks');
+unlike($S->can('drop_in')->($chunkserver), qr/^RequiresMountsFor/m, '... with which one disk does not stop all of it');
+unlike($S->can('drop_in')->($uraft), qr/MountPoint|MountsFor/, 'no lines for disks without disks');
 
 my $fix = $S->can('fix');
 my $file = $fix->($chunkserver);

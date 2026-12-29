@@ -33,8 +33,8 @@ cluster.
   client is not a dependency of this package, the plugin reports it if none of
   the four is there.
 - For goals, trash time, quota and snapshots of raw images, the `leil` tool
-  of the client, in `/usr/bin` or `/usr/local/bin`. Storages without these
-  settings do not need it.
+  of the client, in `/usr/bin` or `/usr/local/bin`. This needs a client of
+  version 5.10.0 or newer. Storages without these settings do not need it.
 - Install this package on **every** node of a cluster. A node without it does
   not know the storage type and drops such storages when it writes the storage
   configuration.
@@ -225,6 +225,10 @@ the name of the file with `-c`. The password is therefore not in the process
 list. The file is removed with the password and with the storage. If it has
 anything but that one line, the plugin does not use it and says so.
 
+With `-c`, `leil-mount` does not read `/etc/leil/leil-mount.cfg`, the file with
+the default options of a node. If you have options in that file, they no longer
+apply to a storage that gets a password: put them into `lfsoptions`.
+
 In the form, an empty password field leaves the password as it is, and the
 box "Remove the password" removes it.
 
@@ -250,7 +254,11 @@ sets them with `leil setgoal` and `leil settrashtime` on
 - the directories of the guests below `images` that exist, so that their next
   disk gets the goal too.
 
-It does so once after the settings changed, not on every look at the storage.
+It does so once after the settings changed and once after every new mount, for
+example after a reboot, not on every look at the storage. **A goal or trash time
+that you set by hand on one of these directories does not last:** after
+`leil setgoal ec_4_2 /mnt/pve/leil1/images/105`, the directory has the goal of
+`lfsgoal` again as soon as any node mounts the storage anew. Files keep theirs.
 The goals have to exist on the master, and the export has to allow them
 (`mingoal`, `maxgoal`, `mintrashtime`, `maxtrashtime`).
 
@@ -343,7 +351,12 @@ Things to know:
   storage with guest disks. On the node of the rollback, the new contents are
   there at once.
 - A snapshot counts its full size in listings and quotas of LeilFS, though it
-  shares its data.
+  shares its data. LeilFS refuses every write to a folder that is over its hard
+  quota, also to space that a disk has already. So a snapshot, a linked clone,
+  or the backup of a container in snapshot mode is refused if the copy would
+  bring the folder of the storage over its quota. The size that counts is what
+  `leil dirinfo` shows for the disk: the parts that hold data. The plugin only
+  sees a quota of the folder of the storage, not one of a folder above it.
 - Removing a snapshot, rolling back and reading a snapshot keep working when
   the setting is switched off again. Taking snapshots and cloning this way do
   not.
@@ -539,6 +552,8 @@ time it writes the file.
 | `goal or trash time not set, new files get the ones of LeilFS - ...` | `leil setgoal` or `leil settrashtime` failed, the reason follows. Usual causes: the goal does not exist on the master, or the export does not allow it. |
 | `reporting the size of the whole file system instead of the quota - ...` | `leil repquota` failed or printed something the plugin does not understand, see [assumptions](#what-the-plugin-assumes-about-leilfs). |
 | `storage '...' has snapshots of raw images switched off (setting 'lfssnapshots')` | A snapshot of a raw image was asked for. Switch the setting on, or use qcow2. |
+| `the quota of the folder has no room for a copy of '...'` | A snapshot, linked clone or container backup in snapshot mode would bring the folder over its hard quota, and guests would get write errors. Remove snapshots or disks, or raise the quota. For the backup, the mode "suspend" works without a copy. |
+| `making a copy of '...' without checking the quota of the folder - ...` | A warning: the `leil` tool did not answer or printed something the plugin does not know. The copy is made. Check the quota yourself. |
 | `leil makesnapshot failed: ...` | LeilFS could not make the copy for a snapshot, rollback or clone, its reason follows. |
 | `a file system of type '...' is mounted on '...', which is not a mount of leil-mount` | Something else is mounted on the mount point. If it is a LeilFS mount, see below. |
 | `the process of an earlier mount is still running (systemd unit 'pve-leilfs-....scope')` | The file system was unmounted, but its process did not exit within five seconds. Check `systemctl status` of the unit. If no guest uses the old mount anymore, stop the unit; the plugin then mounts again. |
@@ -580,11 +595,17 @@ to G10 of [TESTING.md](TESTING.md) check them:
    mount can see. The one of the mounted folder starts with `Directory` and
    the path of the mount point, with or without a `/` at the end. The numbers
    after the path are plain bytes: used, soft limit, hard limit.
+   `leil dirinfo <file>` prints a line `size:` with what the quota counts for
+   the file.
 10. `leil makesnapshot <file> <new file>` makes a copy that is complete and
-    consistent at one moment, also of a file that is open, and fails if the
-    new file exists. It makes the copy past the mount, so a listing on the
-    same node can miss it for a moment. After `link()` or `rename()` through
-    the mount, the node knows the file at once.
+    consistent at one moment **if nothing writes to the file while the copy is
+    made**, also if the file is open, and fails if the new file exists. A copy
+    of a file that is being written can have data that was written after the
+    command returned. So the guest has to be stopped or frozen for the copy.
+    Proxmox VE does that for its snapshots; do the same if you run the command
+    by hand on the disk of a running guest. The copy is made past the mount, so
+    a listing on the same node can miss it for a moment. After `link()` or
+    `rename()` through the mount, the node knows the file at once.
 11. After the process of a mount died, access to the mount point fails with
     "Transport endpoint is not connected" (ENOTCONN), and while the master is
     away it blocks or fails with another error.

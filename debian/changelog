@@ -31,6 +31,8 @@ libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
     as the size of the storage.
   * New setting "lfssnapshots": snapshots and linked clones of raw images,
     made as copies that share their data on LeilFS (leil makesnapshot).
+    A copy that would bring the folder over its hard quota is refused,
+    because guests would get write errors after it.
     Tried with LeilFS 5.13.0 and Proxmox VE 9.3.1 in containers, not yet on
     real servers, see TESTING.md.
   * Order the mount after remote-fs-pre.target, so that servers of LeilFS on
