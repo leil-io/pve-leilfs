@@ -7,13 +7,30 @@
 
 | Done | By |
 |---|---|
-| `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `systemd-run` and `systemctl`; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
-| Add and edit form in a browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, built from source, with a stub API | once, by hand, during development |
+| `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
+| `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
+| `t/cluster/gates.sh`, G1 to G3 | passed once with LeilFS 5.13.0, on a single Linux machine without Proxmox VE. **Open on a node** |
+| `t/cluster/smoke.sh` | **never run on a node**, only with stand-ins for the commands of Proxmox VE |
 | Package build, install, trigger, removal with dpkg and a dummy pve-manager | once, by hand, during development |
 | **Everything below: a Proxmox VE host, a real `leil-mount`, a real LeilFS** | **open** |
 
-Nothing in this package has run on Proxmox VE or mounted a LeilFS yet. Do not
+The plugin itself has not run on Proxmox VE or mounted a LeilFS yet. Do not
 release before the gates and tests below have passed.
+
+## Helpers for the cluster run
+
+| Script | Does | Covers |
+|---|---|---|
+| `t/cluster/gates.sh <master> [<port> [<subfolder>]]` | Mounts by hand on a temporary directory, looks at the mount and its process, unmounts. Proxmox VE is not involved. | G1 to G3, and how long the mount process takes to exit |
+| `t/cluster/smoke.sh --yes <master> <subfolder>` | Adds a storage `leilsmoke`, checks mount and scope, tries input that must be refused, ten rounds of unmount and remount, an image, removal. **Changes the storage configuration.** | Parts of tests 1, 2, 5 and 10 |
+| `make check-browser` on a node | The form in the web interface of that node's version, against a stand-in API. See `t/browser/README.md`. | The form, not the plugin |
+
+`gates.sh` prints `NOT CHECKED` for what it could not find out, and then ends
+with status 3 instead of 0. That is not a pass: do those checks by hand.
+
+Neither shell script has run on a Proxmox VE node yet. Read them before the
+first run and treat a failure of the script itself as a finding about the
+script.
 
 ## Setup
 
@@ -42,7 +59,7 @@ failure.
 |---|---|---|
 | G1 | On one node, by hand: `mkdir /mnt/g1 && leil-mount -H leil-master.example.com -P 9421 -S /pve /mnt/g1 2>&1 \| cat; echo done` | Prints `done` within a few seconds, and `ls /mnt/g1` shows the folder. A process of `leil-mount` keeps running. (The `\| cat` shows whether that process keeps the output of its parent open. If `done` only appears when the file system is unmounted, the plugin would wait 20 seconds on every mount: report it.) |
 | G2 | `findmnt -no FSTYPE /mnt/g1` | `fuse` or `fuse.<name>`. |
-| G3 | `umount /mnt/g1`, then mount again with two options, each with its own `-o`, for example `-o ro -o <another option>` | Mounts, and both options are in effect. Then `umount /mnt/g1 && rmdir /mnt/g1`. |
+| G3 | `umount /mnt/g1`, then mount again with two options, each with its own `-o`, `-o ro -o noexec`. Look at `findmnt -no OPTIONS /mnt/g1`. (Not `nodev` or `nosuid`: they are on without being asked for.) | Mounts, and both options are in effect. Then `umount /mnt/g1 && rmdir /mnt/g1`. |
 | G4 | After test 2: a VM disk on `leil1` with the default settings (cache "Default (No cache)", which opens the image with `O_DIRECT`), VM started | The VM boots. If it only starts with another cache mode, document that as a requirement before the release. |
 
 ## Tests
@@ -325,6 +342,95 @@ After reloading the browser, the form works as in tests 1 and 3.
    Expected: mounted again by `leil-mount`. The order is `/usr/bin/leil-mount`,
    `/usr/local/bin/leil-mount`, `/usr/bin/sfsmount`, `/usr/local/bin/sfsmount`.
 
+### 13. The remaining checks of the Proxmox VE plugin guide
+
+Proxmox asks plugin authors for these in its storage plugin development
+guide, in addition to what tests 1 to 8 cover. All on `leil1`.
+
+1. **Proxmox's storage plugin test suite.** Run it against a `leilfs`
+   storage, as its documentation describes. Expected: no failure. Keep its
+   report with the results below.
+2. **vTPM and EFI.** A VM with OVMF, an EFI disk and a TPM state volume, all
+   on `leil1`. Boot, reboot, snapshot (qcow2 EFI disk), live migrate.
+3. **Disk bus types.** One disk each as SCSI (VirtIO SCSI single), VirtIO
+   Block, SATA and IDE, raw and qcow2. Boot from each, run the `fio` verify of
+   test 4 on each.
+4. **Discard.** A disk with "Discard" on: write 2 GiB in the guest, delete it,
+   `fstrim`. Record whether the space of the image file on LeilFS shrinks
+   (`du` and `leil dirinfo` on the file), for raw and qcow2. Not shrinking is
+   a finding to document, not a failure.
+5. **Offline migration.** A stopped VM and a stopped container to another
+   node, and back. Expected: no disk is copied.
+6. **Migration under load.** As test 7, with `fio --rw=randwrite` at full
+   speed in the guest during the migration, five times in a row.
+7. **Purging a disk.** Remove a VM with "Purge". Expected: its files are gone
+   from `images/`. Record the free space before and after, and again after the
+   trash time of the folder (`leil gettrashtime /mnt/pve/leil1`): LeilFS keeps
+   deleted files until then.
+
+### 14. Failures
+
+Each with VM 9001 running `fio` with verification on node1, and a second VM
+idle. After each: the state of the VMs, the log of pvestatd, and what was
+needed to get back to normal. These define the recovery chapter of the user
+guide; record what really happens, also where it differs from the guide.
+
+1. **The mount process dies.** `systemctl kill --signal=KILL 'pve-leilfs-mnt-pve-leil1.scope'`
+   on node1. Expected by design: the storage becomes inactive on node1, the
+   VMs get I/O errors, nothing is remounted over the dead mount by itself, the
+   other nodes are not affected. Then follow the guide ("Transport endpoint is
+   not connected") and confirm that it works as written.
+2. **Master outage.** Stop the LeilFS master for one minute, then for ten.
+   Expected in both cases: the storage is shown as offline on all nodes, and
+   pvestatd keeps reporting the other storages. After one minute, the VMs' I/O
+   continues and `fio` verifies. During ten minutes, reads can fail after about
+   three (165 seconds in a test without Proxmox VE), and a disk that had a
+   failed write gives errors until its VM is stopped and started. Record after
+   how long guests see errors, for reads and for writes, what their file
+   systems do, and that a stop and start is enough.
+3. **Master failover**, if the LeilFS has a standby master: fail over under
+   load. Same expectations as step 2.
+4. **A chunkserver is lost** under load, with a goal that tolerates it.
+   Expected: no guest notices.
+5. **A node loses the storage network** (not the cluster network): block the
+   master and chunkservers with a firewall rule on node1 for five minutes.
+   Record what the guests and pvestatd on node1 do, and that the other nodes
+   are unaffected.
+6. **A node is powered off** with an HA-managed VM on `leil1`. Expected: the
+   VM is started on another node after fencing and its disk is intact (the
+   guest's file system check is clean). This is also the check that nothing
+   but the fenced node can still write to the disk.
+7. **`systemctl restart pvestatd pvedaemon pveproxy`** on node1 under load.
+   Expected: nothing happens to the mount or the VMs.
+
+### 15. Soak
+
+Three days on the cluster of test 1: four VMs with `fio` in a loop with
+verification, a nightly backup job to `leil1`, a live migration of each VM
+every hour by a script, a snapshot and rollback of one qcow2 VM daily.
+
+Record daily: memory of the mount process on each node
+(`systemctl status` of the scope), memory of pvestatd, `findmnt | wc -l`,
+the number of `pve-leilfs` units, warnings in the logs. Expected: no growth,
+no errors, one mount per storage and node throughout.
+
+### 16. Performance baseline
+
+Not a pass/fail test: numbers to put into the user guide and to compare later
+versions against. In a VM with 4 vCPUs and a 32 GiB disk on `leil1`, VirtIO
+SCSI single, IO thread on.
+
+| Disk | Cache | 4k random read IOPS | 4k random write IOPS | 1M sequential read MB/s | 1M sequential write MB/s |
+|---|---|---|---|---|---|
+| raw | Default (no cache) | | | | |
+| raw | Write back | | | | |
+| qcow2 | Default (no cache) | | | | |
+| qcow2 | Write back | | | | |
+
+`fio --direct=1 --ioengine=libaio --iodepth=32 --runtime=120 --time_based`
+with `--rw=randread|randwrite --bs=4k` and `--rw=read|write --bs=1M`. Note
+the goal of the folder and the mount options used.
+
 ## Result
 
 | Test | Proxmox VE version | Date | Result | Notes |
@@ -343,3 +449,7 @@ After reloading the browser, the form works as in tests 1 and 3.
 | 10 Removal | | | | |
 | 11 Update of pve-manager | | | | |
 | 12 Without leil-mount, with sfsmount | | | | |
+| 13 Remaining Proxmox checks | | | | |
+| 14 Failures | | | | |
+| 15 Soak | | | | |
+| 16 Performance baseline | | | | |

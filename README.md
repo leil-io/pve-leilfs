@@ -14,7 +14,9 @@ mounts with `leil-mount`.
 | Shared | yes, so guests can be migrated live |
 | Proxmox VE | 9.0 and later (storage API versions 12 to 17) |
 
-Before a release, run the tests in [TESTING.md](TESTING.md) on a cluster.
+New to it? Start with the [user guide](docs/USER-GUIDE.md). This file is the
+reference. Before a release, run the tests in [TESTING.md](TESTING.md) on a
+cluster.
 
 ## Requirements
 
@@ -293,7 +295,8 @@ Useful commands: `pvesm status`, `findmnt <path>`,
 | `www/leilfs-storage.js` | The form of the web interface. |
 | `scripts/` | The helpers that the package installs: `webui-hook`, `cleanup-mounts`. |
 | `debian/` | The Debian packaging, with the systemd units and the trigger for `pve-manager`. |
-| `t/` | The tests that `make check` runs. |
+| `docs/` | The user guide, which the package installs with this file. |
+| `t/` | The tests that `make check` runs, the browser test of the form (`t/browser/`) and two scripts for a real node (`t/cluster/`). |
 | `TESTING.md` | The tests for a real cluster, with the state of each. |
 | `LICENSE` | The GNU Affero General Public License, version 3. |
 
@@ -311,14 +314,19 @@ Do not put passwords or the contents of `/etc/pve/priv` into an issue.
 
 ## Building and testing
 
-    make deb        # needs debhelper
-    make check      # also run by the package build
+    make deb             # needs debhelper
+    make check           # also run by the package build
+    make check-browser   # the form in a headless browser, see t/browser/README.md
 
-`make check` runs three test files. `t/webui-hook.t` runs anywhere.
-`t/plugin.t` needs `libpve-storage-perl` and is skipped without it; it uses a
-stand-in for `leil-mount` and a mount table in a file, so it mounts nothing
-and leaves the storage configuration of the system alone. `t/webform.js` needs
+`make check` runs four test files. `t/webui-hook.t` runs anywhere.
+`t/plugin.t` and `t/api.t` need `libpve-storage-perl` and are skipped without
+it. They use stand-ins for `leil-mount`, `systemd-run` and `systemctl`, a
+mount table in a file and a storage configuration in memory, so they mount
+nothing and leave the configuration of the system alone. `t/webform.js` needs
 Node.js and is skipped without it.
+
+`t/cluster/` has two scripts for a node with a real LeilFS, see
+[TESTING.md](TESTING.md).
 
 ## Sources
 
