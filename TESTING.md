@@ -11,6 +11,7 @@
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
 | `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 22 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 29 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
 | G5 to G10 | passed once with LeilFS 5.13.0, on one Linux machine without Proxmox VE, with `qemu-io` or `fio` in place of a guest. Not checked: G6 on a client before 5.10.0 |
+| The user guide section "Two servers that stand in for each other": loss of the machine with the master, the steps by hand, a running guest, restore from Proxmox Backup Server 4.2.16, return of the machine; `umount -f -l` with programs that hang | tried once by hand on 29 December 2026, in the containers of `t/proxmox` |
 | **Everything below on real servers** | **open** |
 
 Containers on one machine share a kernel, a clock and a disk. That run says

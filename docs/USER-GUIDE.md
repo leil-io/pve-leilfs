@@ -46,7 +46,8 @@ Check from every node that the master answers and the client is there:
 
 If your LeilFS has a standby master, use the address that moves with the
 active master, a floating IP address or a DNS name, and not the address of one
-machine. A node mounts from one address.
+machine. A node mounts from one address. For a setup of two machines, see
+[Two servers that stand in for each other](#two-servers).
 
 ## 2. Install
 
@@ -345,6 +346,80 @@ every user of a node can read it. A password protects a folder only if no
 other line of the exports opens it: `* / rw,alldirs` lets every client into
 every folder without one.
 
+<a id="two-servers"></a>
+### Two servers that stand in for each other
+
+A small setup can be two machines, each with Proxmox VE, Proxmox Backup Server
+and servers of LeilFS: the master and a chunkserver on the first, a shadow
+master and a chunkserver on the second, and goal 2. Both then hold all data,
+and reads come from the disks of the machine itself. When one machine fails,
+the other one can run guests and restore backups, after a few steps by hand.
+
+What follows was tried in containers with LeilFS 5.13.0, Proxmox VE 9.3.1 and
+Proxmox Backup Server 4.2.16. Try it with your machines before you need it.
+
+**Set the order of the servers first**, on both machines, as described in
+[LeilFS servers on a Proxmox VE node](#servers-on-nodes).
+
+**One cluster, or two installations.** Both work, with different limits:
+
+- Two machines that are not in one cluster count as two clusters. Give each of
+  them its own subfolder for guest disks. Moving a guest from one to the other
+  (`qm remote-migrate`, or Proxmox Datacenter Manager) copies its disks, even
+  though both use the same LeilFS.
+- In a cluster, a migration leaves the disks where they are. But a cluster of
+  two machines stops working when one of them is off: guests that run keep
+  running, and nothing can be started or changed. `pvecm expected 1` on the
+  remaining machine lifts that until the other one is back. Use it only when
+  the other machine is really off.
+
+**Give the LeilFS master an address of its own**, next to the addresses of the
+two machines. Use it in the setting Master of the storages, and as
+`MASTER_HOST` of both chunkservers and of the shadow master. Add it by hand on
+the machine that has the master:
+
+    ip addr add 192.0.2.10/24 dev vmbr0
+
+Do not write it into the network configuration of a machine. A machine that
+comes back after a failure must not take the address again by itself. This
+also means: after each start of the machine with the master, add it again.
+
+**When the machine with the master has failed**, on the other one:
+
+1. Make sure that the failed machine is off and stays off.
+2. In the configuration of the LeilFS master, for example
+   `/etc/leil/leil-master.cfg`, set `PERSONALITY = master`. Then run
+   `systemctl reload` for its service.
+3. Add the address of the master, with the command above.
+
+The storage becomes active again within about 10 seconds. Nothing has to be
+changed in Proxmox VE. For guests that were running, see
+[After the master was away](#master-away).
+
+When the machine with the shadow master fails, there is nothing to do.
+
+**When the failed machine is back**, it must not have the address of the
+master. Without the address, its LeilFS master disturbs nobody, even if it
+still starts as a master. Set `PERSONALITY = shadow` there and run
+`systemctl restart` for its service; a reload is not enough in this direction.
+Its chunkserver connects by itself. LeilFS makes the missing copies, which
+starts after some minutes. Do not switch the roles back before that is done:
+`leil-admin chunks-health <master> 9421` must show no file as unsafe or lost.
+
+**Proxmox Backup Server.** Give the backups their own storage or subfolder. A
+datastore is a folder below the mount point, for example
+`/mnt/pve/leil-backup/pbs`. Only one Backup Server may work with it at a time.
+Switch it off on the other one:
+
+    proxmox-backup-manager datastore update <name> --maintenance-mode offline
+
+When the active Backup Server has failed, make the datastore available on the
+other one: `proxmox-backup-manager datastore update <name> --delete maintenance-mode`.
+
+The two copies protect against the loss of a machine. They do not protect
+against deleted or damaged files, because both copies change together. Keep
+another copy of important backups outside of this LeilFS.
+
 ## 7. Everyday tasks
 
 ### Change what the storage may hold, or which nodes use it
@@ -469,6 +544,7 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. How to set one: [Quota](#quota). |
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |
 | Log says `the LeilFS tool 'leil' is not installed on node ...` | A setting of the storage needs the `leil` tool of the LeilFS client. | Install a current LeilFS client on that node. |
+| Commands such as `ls` or `df` hang, and cannot be ended | The master is away, or the node cannot reach it. Programs wait until it answers. | They continue when it is back. If it stays away, stop the guests that use the storage, then run `umount -f -l /mnt/pve/leil1`. This ends the waiting programs with an error. The node mounts the storage again when the master answers. |
 | Log says `the process of an earlier mount is still running` | The storage was unmounted, but its process did not exit. | If no guest uses the old mount anymore: `systemctl stop '<the unit named in the message>'`. |
 | On shutdown, the console says `target is busy` or `Failed unmounting` for a disk of a chunkserver, or the shutdown hangs | Servers of LeilFS run on this node and are stopped before the guests. | See [LeilFS servers on a Proxmox VE node](#servers-on-nodes). |
 | A live migration wants to copy the disk | The storage is not marked as shared. | Edit the storage and tick **Shared**. |
