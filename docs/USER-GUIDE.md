@@ -235,10 +235,16 @@ Do this once on every node that runs LeilFS servers:
 
        systemctl list-units --type=service '*master*' '*chunkserver*'
 
-2. Run `systemctl edit <service>` for each of them and enter these lines. For
-   a chunkserver, name all its data disks and metadata disks: all of them in the
-   line `WantsMountsFor`, and each in a line `AssertPathIsMountPoint` of its
-   own. Leave both out for the master, unless its data is on a disk of its own.
+2. Run `systemctl edit <service>` for each of them. For the master, also a
+   shadow master, enter these lines:
+
+       [Unit]
+       Wants=remote-fs-pre.target
+       Before=remote-fs-pre.target
+
+   For a chunkserver, also name all its data disks and metadata disks: all of
+   them in the line `WantsMountsFor`, and each in a line
+   `AssertPathIsMountPoint` of its own:
 
        [Unit]
        Wants=remote-fs-pre.target
@@ -246,6 +252,10 @@ Do this once on every node that runs LeilFS servers:
        WantsMountsFor=/mnt/hdd1 /mnt/hdd2
        AssertPathIsMountPoint=/mnt/hdd1
        AssertPathIsMountPoint=/mnt/hdd2
+
+   Do not enter the disks of the chunkserver for the master. If one of them is
+   missing, the master would not start, and the whole storage would be down. The
+   master only needs such lines for a disk that holds its own data.
 
    If the servers run in containers, do the same for the service that runs the
    containers, for example `docker.service`.
@@ -277,6 +287,15 @@ storage, see [Mount options](#mount-options).
 
 A node that stops takes its LeilFS servers with it. With several nodes, use a
 goal that allows the loss of one.
+
+**The order between nodes** is up to you; the setting works within one node
+only. While no master runs, the storage does not answer on any node. A node that
+shuts down then can hang at "PVE guests", because Proxmox VE sets no time limit
+for that step:
+
+- To switch off all nodes, switch off the one with the master last.
+- To switch off only the node with the master, make another one the master
+  first, see [Two servers that stand in for each other](#two-servers).
 
 **Goal, trash time and quota.** LeilFS decides per folder how files are
 protected, how long deleted files are kept, and how much may be stored. New
@@ -412,6 +431,10 @@ The storage becomes active again within about 10 seconds. Nothing has to be
 changed in Proxmox VE. For guests that were running, see
 [After the master was away](#master-away).
 
+**To switch off the machine with the master on purpose**, move the master first.
+Stop the service of the LeilFS master on it and remove the address there
+(`ip addr del 192.0.2.10/24 dev vmbr0`). Then do steps 2 and 3 on the other one.
+
 When the machine with the shadow master fails, there is nothing to do.
 
 **When the failed machine is back**, it must not have the address of the
@@ -503,8 +526,8 @@ the cluster. It mounts the LeilFS storages by itself.
 Migrate its guests away and reboot or shut down as usual. On shutdown, the
 guests are stopped before LeilFS is unmounted. After the reboot the storage is
 mounted again without any action. If the node also runs servers of LeilFS, it
-needs a setting once, see
-[LeilFS servers on a Proxmox VE node](#servers-on-nodes).
+needs a setting once, and the node with the master needs a plan for the others,
+see [LeilFS servers on a Proxmox VE node](#servers-on-nodes).
 
 ### Update Proxmox VE
 
