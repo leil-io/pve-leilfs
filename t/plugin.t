@@ -1070,6 +1070,10 @@ case "\$1" in
     repquota)
         if [ -e $tmp/quota-output ]; then cat $tmp/quota-output; fi
         ;;
+    dirinfo)
+        if [ -e $tmp/dirinfo-output ]; then cat $tmp/dirinfo-output; exit; fi
+        printf '%s:\\n inodes:   1\\n length:   1073741824\\n size:   67113984\\n realsize:   134227968\\n' "\$2"
+        ;;
 esac
 EOF
 sub install_leil {
@@ -1723,7 +1727,8 @@ is_deeply(leil_calls(), [], '... and without running the tool');
 
 ok(eval { $class->volume_snapshot($snap, 'snap', $raw, 'one'); 1 }, 'a snapshot of a raw image') or diag($@);
 my $tool_copies = sub { return [map { s/\.copy-[0-9]+-[0-9]+$/.copy-X/r } leil_calls()->@*] };
-is_deeply($tool_copies->(), ["makesnapshot $snap_dir/$raw $snap_dir/$raw.snap-one.copy-X"], 'is made with leil makesnapshot, next to the image');
+is_deeply($tool_copies->(), ["repquota -n -a $tmp/mnt/snap", "makesnapshot $snap_dir/$raw $snap_dir/$raw.snap-one.copy-X"],
+    'is made with leil makesnapshot, next to the image, after a look at the quota');
 is_deeply([sort map { s/^.*\///r } glob("$snap_dir/100/*")], ['vm-100-disk-0.raw', 'vm-100-disk-0.raw.snap-one', 'vm-100-disk-1.qcow2'],
     '... under a name of its own first, of which nothing is left');
 is((stat("$snap_dir/$raw.snap-one"))[3], 1, 'the snapshot has one name only');
@@ -1830,7 +1835,8 @@ leil_calls();
 # linked clones
 my $clone = eval { $class->clone_image($snap, 'snap', $base_image, 101) };
 is($clone, '101/vm-101-disk-0.raw', 'the linked clone of a raw base image is a raw image that does not name the base image') or diag($@);
-is_deeply($tool_copies->(), ["makesnapshot $snap_dir/$base_image $snap_dir/101/vm-101-disk-0.raw.copy-X"], 'made with leil makesnapshot');
+is_deeply($tool_copies->(), ["repquota -n -a $tmp/mnt/snap", "makesnapshot $snap_dir/$base_image $snap_dir/101/vm-101-disk-0.raw.copy-X"],
+    'made with leil makesnapshot, after a look at the quota');
 is_deeply([read_lines("$snap_dir/101/vm-101-disk-0.raw")], ['template'], 'with the contents of the base image');
 is((stat("$snap_dir/101/vm-101-disk-0.raw"))[2] & 0222, 0200, 'and writable, other than the base image');
 is(eval { $class->clone_image($snap, 'snap', $base_image, 101) }, '101/vm-101-disk-1.raw', 'a second clone gets the next name');
@@ -1863,6 +1869,60 @@ SKIP: {
     open(STDOUT, '>&', $stdout) or die $!;
     is($clone, '900/base-900-disk-0.raw/103/vm-103-disk-0.qcow2', 'without lfssnapshots, the clone is the qcow2 image of Proxmox VE') or diag($@);
     is_deeply(leil_calls(), [], '... made without the tool');
+}
+
+# the quota of the folder: LeilFS counts a copy with its full size, and refuses
+# all writes to a folder that is over its quota
+{
+    make_path("$snap_dir/100", "$snap_dir/901");
+    write_file("$snap_dir/100/vm-100-disk-0.raw", "first\n");
+    write_file("$snap_dir/901/base-901-disk-0.raw", "template\n", 0444);
+    my $base = '901/base-901-disk-0.raw';
+    my ($copy, $mib) = (67113984, 1024 * 1024); # what the stand-in prints as size
+    my $hard = 1024 * $mib;
+    my $quota_of = sub { write_file("$tmp/quota-output", "Directory $tmp/mnt/snap/ -- $_[0] 0 $_[1] 9 0 0\n") };
+    my $files = sub { return [map { s/^.*\///r } glob("$snap_dir/100/* $snap_dir/104/*")] };
+
+    $quota_of->($hard - $copy, $hard);
+    $warning = warnings_of(sub { ok(eval { $class->volume_snapshot($snap, 'snap', $raw, 'fits'); 1 }, 'a snapshot that just fits into the quota') or diag($@) });
+    is($warning, '', '... without a warning');
+    is((leil_calls()->@*)[1], "dirinfo $snap_dir/$raw", '... the size is the one that LeilFS counts, not the length of the file');
+    $class->volume_snapshot_delete($snap, 'snap', $raw, 'fits');
+
+    $quota_of->($hard - $copy + 1, $hard);
+    ok(!eval { $class->volume_snapshot($snap, 'snap', $raw, 'one'); 1 }, 'one byte less room, and the snapshot is refused');
+    is($@, "storage 'snap': the quota of the folder has no room for a copy of 'vm-100-disk-0.raw'. 960 MiB of 1024 MiB are used,"
+        . " and LeilFS counts the copy with 64 MiB. Above the quota, guests on this storage would get write errors."
+        . " Remove snapshots or disks, or raise the quota.\n", '... with the numbers and what to do');
+    ok(!eval { $class->clone_image($snap, 'snap', $base, 104); 1 }, 'so is a linked clone');
+    like($@, qr/^storage 'snap': the quota of the folder has no room for a copy of 'base-901-disk-0\.raw'\./, '... for the same reason');
+    ok(!-e "$snap_dir/104", '... and it leaves no directory behind');
+    is_deeply($files->(), ['vm-100-disk-0.raw'], 'nothing was copied');
+    is(scalar(grep { m/^makesnapshot/ } leil_calls()->@*), 0, '... or tried');
+
+    local $PVE::Storage::Custom::LeilFSPlugin::QUOTA_CACHE_TIME = 3600;
+    my $with_size = { $snap->%*, lfsquota => 1 };
+    $class->status('snap', $with_size, {});
+    $quota_of->(0, $hard);
+    ok(eval { $class->volume_snapshot($with_size, 'snap', $raw, 'one'); 1 }, 'the check asks LeilFS, not the memory of the status') or diag($@);
+    $quota_of->($hard, $hard);
+    ok(eval { $class->volume_snapshot_rollback($snap, 'snap', $raw, 'one'); 1 }, 'a rollback works in a full folder') or diag($@);
+    ok(eval { $class->volume_snapshot_delete($snap, 'snap', $raw, 'one'); 1 }, '... and so does removing a snapshot') or diag($@);
+
+    write_file("$tmp/quota-output", "Directory $tmp/mnt/snap/ -- 1 0 0 9 0 0\nDirectory $tmp/mnt/snap/images -- 5 0 5 1 0 0\n");
+    leil_calls();
+    ok(eval { $class->volume_snapshot($snap, 'snap', $raw, 'one'); 1 }, 'no hard quota of the folder, no limit') or diag($@);
+    is(scalar(grep { m/^dirinfo/ } leil_calls()->@*), 0, '... and no need to know the size');
+    $class->volume_snapshot_delete($snap, 'snap', $raw, 'one');
+
+    $quota_of->($hard, $hard);
+    write_file("$tmp/dirinfo-output", "something else\n");
+    $warning = warnings_of(sub { ok(eval { $class->volume_snapshot($snap, 'snap', $raw, 'one'); 1 }, 'a check that is not possible does not stop the snapshot') or diag($@) });
+    is($warning, "storage 'snap': making a copy of '$snap_dir/$raw' without checking the quota of the folder - the output of 'leil dirinfo' was not understood\n",
+        '... but is reported');
+    $class->volume_snapshot_delete($snap, 'snap', $raw, 'one');
+    unlink("$tmp/dirinfo-output", "$tmp/quota-output", "$snap_dir/901/base-901-disk-0.raw");
+    leil_calls();
 }
 
 # the tool fails
