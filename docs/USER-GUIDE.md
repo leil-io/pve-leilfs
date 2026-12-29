@@ -36,7 +36,7 @@ You need:
 | Proxmox VE | Version 9 on every node. |
 | LeilFS | A running LeilFS whose master every node can reach on its client port, 9421 unless you changed it. |
 | A folder | A folder in LeilFS for this cluster, for example `/pve`. See [Planning the layout](#6-planning-the-layout) for why not the root. |
-| LeilFS client | Installed on every node. It provides `leil-mount`, or `sfsmount` in clients before 5.10.0, and the `leil` tool, which goals, trash time, quota and snapshots of raw images need. |
+| LeilFS client | Installed on every node. It provides `leil-mount`, or `sfsmount` in clients before 5.10.0, and the `leil` tool, which goals, trash time, quota and snapshots of raw images need. These four need a client of version 5.10.0 or newer. |
 | Access | The LeilFS master must export the folder read-write to the addresses of your nodes. |
 
 Check from every node that the master answers and the client is there:
@@ -183,7 +183,10 @@ Four things differ from qcow2 snapshots:
   and its snapshot can soon take as much space as the disk. Take a snapshot
   before a change and remove it afterwards, rather than keeping many.
 - LeilFS counts a snapshot with its full size in listings and quotas, though
-  it shares its data with the disk.
+  it shares its data with the disk. If the folder of the storage has a quota, a
+  snapshot that does not fit into it is refused, and so is a linked clone or
+  the backup of a container in snapshot mode. Above its quota, LeilFS would
+  refuse the writes of your guests. Plan the quota with room for them.
 
 This is new in 0.3. It was tried with LeilFS 5.13.0 on one test machine, not
 yet with guests on a Proxmox VE cluster. Until Leil Storage has released it as
@@ -233,14 +236,16 @@ Do this once on every node that runs LeilFS servers:
        systemctl list-units --type=service '*master*' '*chunkserver*'
 
 2. Run `systemctl edit <service>` for each of them and enter these lines. For
-   a chunkserver, name all its data disks and metadata disks in the last line.
-   Leave the last line out for the master, unless its data is on a disk of its
-   own.
+   a chunkserver, name all its data disks and metadata disks: all of them in the
+   line `WantsMountsFor`, and each in a line `AssertPathIsMountPoint` of its
+   own. Leave both out for the master, unless its data is on a disk of its own.
 
        [Unit]
        Wants=remote-fs-pre.target
        Before=remote-fs-pre.target
-       RequiresMountsFor=/mnt/hdd1 /mnt/hdd2
+       WantsMountsFor=/mnt/hdd1 /mnt/hdd2
+       AssertPathIsMountPoint=/mnt/hdd1
+       AssertPathIsMountPoint=/mnt/hdd2
 
    If the servers run in containers, do the same for the service that runs the
    containers, for example `docker.service`.
@@ -250,17 +255,21 @@ Do this once on every node that runs LeilFS servers:
 
        journalctl -b -1 | grep -iE 'busy|failed unmounting'
 
-The last line has a second use. It makes the chunkserver wait for its disks
-when the node starts. Without it, and with disks that have the option `nofail`
-in `/etc/fstab`, the chunkserver can start first, find empty folders, and
-report the data of those disks as missing.
+The lines with the disks have a second use. They make the chunkserver wait for
+its disks when the node starts. Without them, and with disks that have the
+option `nofail` in `/etc/fstab`, the chunkserver can start first, find empty
+folders, and report the data of those disks as missing.
 
-If one of these disks is dead or missing when the node starts, its chunkserver
-does not start at all. That is on purpose: it must not write into the empty
-folder where the disk should be. To start it with the other disks, take the
-disk out of the list of disks of the chunkserver and out of the line
-`RequiresMountsFor`, then start the service. LeilFS makes the missing copies
+If one of these disks is dead or missing when the chunkserver starts, it does
+not start at all, and its log says "asserts failed". That is on purpose: it must
+not write into the empty folder where the disk should be. To start it with the
+other disks, take the disk out of the list of disks of the chunkserver and out
+of both kinds of lines, then start the service. LeilFS makes the missing copies
 again from the other servers, if the goal allows it.
+
+A disk that fails while the chunkserver runs does not stop it: it goes on with
+the others. Do not use `RequiresMountsFor` in place of these lines. It would
+stop the whole chunkserver together with one disk.
 
 `nofail` belongs into the lines of these disks in `/etc/fstab`, if you want the
 node to start without them. It does not belong into the settings of the
@@ -289,6 +298,9 @@ created afterwards.** Disks, backups and images that exist keep what they
 have. To change those too, run for example
 `leil setgoal -r ec_4_2 /mnt/pve/leil1/dump` on one node, at a quiet time:
 LeilFS then rewrites the data of every file below that folder.
+
+Do not set another goal by hand on the folder of one guest. After the next
+reboot of any node, the folder has the goal of the storage again.
 
 Check with `pve-leilfs status leil1` ("goal and trash time are set") and
 `leil getgoal /mnt/pve/leil1/dump`.
@@ -345,6 +357,10 @@ Do not put the password into the mount options (`sfspassword=...`): there,
 every user of a node can read it. A password protects a folder only if no
 other line of the exports opens it: `* / rw,alldirs` lets every client into
 every folder without one.
+
+For a storage with a password, `leil-mount` does not read the default options of
+the node in `/etc/leil/leil-mount.cfg`. If you use that file, enter its options
+as mount options of the storage.
 
 <a id="two-servers"></a>
 ### Two servers that stand in for each other
@@ -543,6 +559,7 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Log says `goal or trash time not set, new files get the ones of LeilFS` | LeilFS refused the goal or the trash time. The storage works, with the protection LeilFS gives by default. | The message ends with the reason. Usually the goal does not exist on the master, or the export does not allow it. Correct the goal; the node tries again within a minute. |
 | The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. How to set one: [Quota](#quota). |
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |
+| A snapshot, a clone or a container backup says `the quota of the folder has no room for a copy` | The copy counts with its full size, and the folder would be over its quota. Your guests could not write anymore. | Remove old snapshots, or raise the quota. For the backup of a container, choose the mode "Suspend". |
 | Log says `the LeilFS tool 'leil' is not installed on node ...` | A setting of the storage needs the `leil` tool of the LeilFS client. | Install a current LeilFS client on that node. |
 | Commands such as `ls` or `df` hang, and cannot be ended | The master is away, or the node cannot reach it. Programs wait until it answers. | They continue when it is back. If it stays away, stop the guests that use the storage, then run `umount -f -l /mnt/pve/leil1`. This ends the waiting programs with an error. The node mounts the storage again when the master answers. |
 | Log says `the process of an earlier mount is still running` | The storage was unmounted, but its process did not exit. | If no guest uses the old mount anymore: `systemctl stop '<the unit named in the message>'`. |
