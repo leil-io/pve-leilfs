@@ -28,6 +28,9 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
           sudo modprobe -a loop fuse tun
+          # Write to the disk early and in small steps, not gigabytes at once:
+          # that stops everything for seconds, also the guest under test.
+          sudo sysctl vm.dirty_background_bytes=67108864 vm.dirty_bytes=268435456
       - name: Start two nodes and a LeilFS
         run: t/proxmox/run up
       - name: make check, with the Proxmox VE of the node

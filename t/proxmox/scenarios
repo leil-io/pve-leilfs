@@ -386,6 +386,8 @@ END
 }
 t_node_killed() {
     local status=0
+    # after the scenario before, it may still wait for the master
+    NODE=node2 wait_active 120 || return 1
     NODE=node2 sh_on_node <<'END' || return 1
 qm create 813 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null
 D=$M/images/813/vm-813-disk-0.raw

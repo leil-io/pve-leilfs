@@ -12,7 +12,7 @@ adds a storage and runs:
 |---|---|
 | `run unit` | `make check`, with the Proxmox VE of the node instead of single modules |
 | `run suite` | The [storage plugin tests of Proxmox VE](https://pve.proxmox.com/wiki/Storage_Plugin_Test_Suite) that need no running guest: 20 tests |
-| `run guest` | The other 7, with a small Debian guest that is built for them |
+| `run guest` | The other 7, with a small Debian guest that is built for them. If the only problem is that the guest did not answer within 3 seconds (slow disk), they run once more, and the output says so |
 | `run scripts` | `t/cluster/gates.sh` and `t/cluster/smoke.sh` |
 | `run scenarios` | 22 tests of the settings and commands of this plugin, of its package, and of failures: a lost chunkserver, a master that is away, a killed node, a shutdown. See `scenarios`. With a part of a name, only those: `run scenarios quota` |
 
