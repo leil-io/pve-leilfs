@@ -1,0 +1,31 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Gives the node what a new installation of Proxmox VE has: a bridge for
+# guests and SSH host keys. Without hardware virtualization, VMs get emulated.
+
+set -euo pipefail
+
+# As systemd does on a real node, but not in a container. Otherwise services
+# with a mount namespace of their own keep a storage that was unmounted.
+mount --make-rshared /
+# On a machine with AppArmor, LXC loads a profile for each container.
+if [ -e /sys/module/apparmor ] && ! mountpoint -q /sys/kernel/security; then
+    mount -t securityfs securityfs /sys/kernel/security
+fi
+[ -d /sys/class/net/vmbr0 ] || ip link add vmbr0 type bridge
+ip link set vmbr0 up
+ssh-keygen -A >/dev/null
+printf 'PermitRootLogin yes\n' > /etc/ssh/sshd_config.d/test.conf
+mkdir -p /srv/second
+
+if [ ! -c /dev/kvm ] || ! grep -qE '^flags.* (vmx|svm)( |$)' /proc/cpuinfo; then
+    # The tests create VMs with the defaults, and the default is to use KVM.
+    lib=/usr/share/perl5/PVE
+    sed -i 's|^\( *\$kvm //= \)1\( if is_native_arch\)|\10\2|' "$lib/QemuServer.pm"
+    sed -i 's|\(\$conf->{kvm} // \)is_native_arch(\$arch)|\10|' "$lib/QemuServer/CPUConfig.pm"
+    grep -q '\$kvm //= 0 if is_native_arch' "$lib/QemuServer.pm"
+    grep -q '\$conf->{kvm} // 0' "$lib/QemuServer/CPUConfig.pm"
+    echo "no hardware virtualization: VMs are emulated"
+fi

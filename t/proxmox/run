@@ -1,0 +1,167 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Runs the plugin on Proxmox VE with a real LeilFS, in containers. See README.md.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+results=$here/results
+STORAGE=leil1
+PASSWORD=proxmox-test
+
+usage() {
+    cat <<'TEXT'
+Usage: t/proxmox/run [command]
+
+  all        everything below, in this order, but "down" (the default)
+  up         build the node, start two nodes and a LeilFS, make a cluster
+  unit       make check, with the Proxmox VE of the node
+  suite      the storage plugin tests of Proxmox VE, without a running guest
+  guest      ... and those that need one (slow without hardware virtualization)
+  scripts    t/cluster/gates.sh and t/cluster/smoke.sh
+  scenarios  the settings and commands of this plugin, and failures of LeilFS;
+             with a part of a name: only the tests with that name
+  shell      a shell on node1
+  down       remove the containers and their data
+TEXT
+}
+
+# LEILFS_TEST_COMPOSE: one more compose file, for what a machine needs.
+compose() {
+    docker compose -f "$here/compose.yml" ${LEILFS_TEST_COMPOSE:+-f "$LEILFS_TEST_COMPOSE"} "$@"
+}
+on() {
+    local node=$1
+    shift
+    compose exec -T "$node" "$@"
+}
+wait_for() {
+    local what=$1 seconds=$2 end
+    shift 2
+    end=$((SECONDS + seconds))
+    until "$@" >/dev/null 2>&1; do
+        if ((SECONDS >= end)); then
+            echo "gave up after ${seconds}s: $what" >&2
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+# pveproxy creates the certificates of the node when it starts. "pvecm create"
+# fails if it does the same at that moment.
+node_ready() { on "$1" sh -c "systemctl -q is-active pveproxy && pvesh get /nodes/$1/status --output-format json"; }
+storage_active() { on "$1" sh -c "pvesm status --storage $STORAGE | grep -q ' active '"; }
+has_quorum() { on "$1" sh -c "pvecm status | grep -q '^Quorate: *Yes' && touch /etc/pve/test-node && rm /etc/pve/test-node"; }
+is_member() { on node1 sh -c 'pvecm nodes | grep -qw node2'; }
+sees_both() { on "$1" sh -c '[ "$(pvesh get /nodes --output-format json | grep -o "\"status\":\"online\"" | wc -l)" = 2 ]'; }
+
+up() {
+    compose build node1
+    compose up -d
+    wait_for "node1 is up" 240 node_ready node1
+    wait_for "node2 is up" 240 node_ready node2
+
+    if ! is_member; then
+        local address fingerprint
+        for node in node1 node2; do
+            on "$node" sh -c 'chpasswd' <<<"root:$PASSWORD"
+        done
+        address=$(on node1 sh -c "getent hosts node1 | cut -d' ' -f1")
+        on node1 pvecm create leilfs-test --link0 "$address" >/dev/null
+        wait_for "the cluster of node1 has a quorum" 60 has_quorum node1
+        fingerprint=$(on node1 sh -c 'openssl x509 -in /etc/pve/nodes/node1/pve-ssl.pem -noout -fingerprint -sha256 | cut -d= -f2')
+        wait_for "node1 answers" 120 on node1 curl -ksf https://localhost:8006/
+        on node2 pvesh create /cluster/config/join --hostname "$address" \
+            --fingerprint "$fingerprint" --password "$PASSWORD" >/dev/null || true
+        wait_for "node2 joined" 120 is_member
+    fi
+    wait_for "node2 has a quorum" 120 has_quorum node2
+    wait_for "node1 sees both nodes" 120 sees_both node1
+    wait_for "node2 sees both nodes" 120 sees_both node2
+
+    if ! on node1 pvesm config "$STORAGE" >/dev/null 2>&1 && ! on node1 grep -q "^leilfs: $STORAGE\$" /etc/pve/storage.cfg; then
+        on node1 sh -c 'mkdir -p /mnt/leil-root && leil-mount -H leil-master /mnt/leil-root >/dev/null 2>&1'
+        on node1 sh -c 'mkdir -p /mnt/leil-root/pve && leil setgoal 2 /mnt/leil-root/pve >/dev/null &&
+            leil settrashtime 0 /mnt/leil-root/pve >/dev/null'
+        on node1 pvesm add leilfs "$STORAGE" --lfsmaster leil-master --lfssubfolder /pve \
+            --content images,rootdir,iso,vztmpl,backup,snippets --lfssnapshots 1
+        on node1 pvesm add dir second --path /srv/second --content images,rootdir,backup
+        on node1 pvesm set local --content iso,vztmpl,backup,snippets
+    fi
+    wait_for "$STORAGE is active on node1" 60 storage_active node1
+    wait_for "$STORAGE is active on node2" 60 storage_active node2
+    on node1 pveversion
+}
+
+# suite <name of the report> [option of the test runner...]
+suite() {
+    local name=$1 status=0
+    shift
+    mkdir -p "$results"
+    on node1 proxmox-test-runner storage-plugin-validation "$STORAGE" \
+        --backup-fallback-storage local --migration-target-storage second \
+        --report "/root/$name.md" --report-format markdown "$@" >"$results/$name.log" 2>&1 || status=$?
+    on node1 cat "/root/$name.md" >"$results/$name.md"
+    sed -n '/^\*\*Verdict/p; /^| /p' "$results/$name.md"
+    return "$status"
+}
+guest() {
+    on node1 test-guest-image /var/lib/guest-image/guest.qcow2 >"$results/guest-image.log" 2>&1
+    local image=/var/lib/guest-image/guest.qcow2 log=$results/suite-guest.log
+    suite suite-guest --tags storage-plugin-guest --qga-image "$image" && return 0
+    # The tests give up when the guest is silent for 3 seconds. On a machine
+    # with a slow disk that happens while they write 2 GiB. Any other failure
+    # counts at once, and so does this one if it happens twice.
+    grep -q '^>  not ok ' "$log" || return 1
+    ! grep '^>  not ok ' "$log" | grep -vq 'QEMU guest agent is not running' || return 1
+    echo "The guest did not answer in time. Second and last attempt:"
+    cp "$log" "$results/suite-guest-first.log"
+    suite suite-guest --tags storage-plugin-guest --qga-image "$image"
+}
+
+unit() {
+    local status=0
+    tar -C "$here/../.." --exclude=./.git --exclude=./t/proxmox/results -c . |
+        on node1 sh -c 'rm -rf /root/tree && mkdir /root/tree && tar -C /root/tree -x --no-same-owner && make -C /root/tree check' \
+            >"$results/unit.log" 2>&1 || status=$?
+    echo "make check: $(grep -c '^ok' "$results/unit.log") ok, $(grep -c '^not ok' "$results/unit.log" || true) not ok"
+    return "$status"
+}
+
+scripts() {
+    {
+        on node1 bash -s leil-master 9421 /pve <"$here/../cluster/gates.sh" || true
+        on node1 bash -s -- --yes leil-master /pve <"$here/../cluster/smoke.sh" || true
+    } | tee "$results/scripts.log"
+    ! grep -qE '^(FAIL|NOT CHECKED)' "$results/scripts.log" && grep -q '^PASS' "$results/scripts.log"
+}
+
+mkdir -p "$results"
+case "${1:-all}" in
+    up) up ;;
+    unit) unit ;;
+    suite) suite suite ;;
+    guest) guest ;;
+    scripts) scripts ;;
+    scenarios) LEILFS_TEST_STORAGE=$STORAGE "$here/scenarios" "${2:-}" ;;
+    all)
+        up
+        failed=0
+        unit || failed=1
+        suite suite || failed=1
+        guest || failed=1
+        scripts || failed=1
+        LEILFS_TEST_STORAGE=$STORAGE "$here/scenarios" || failed=1
+        exit "$failed"
+        ;;
+    shell) compose exec node1 bash ;;
+    down) compose down --volumes ;;
+    -h | --help | help) usage ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

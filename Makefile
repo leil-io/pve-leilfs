@@ -7,15 +7,26 @@ DESTDIR =
 PLUGINDIR = $(DESTDIR)/usr/share/perl5/PVE/Storage/Custom
 JSDIR = $(DESTDIR)/usr/share/pve-manager/js
 HELPERDIR = $(DESTDIR)/usr/share/pve-leilfs
+SBINDIR = $(DESTDIR)/usr/sbin
+MAN8DIR = $(DESTDIR)/usr/share/man/man8
 
-all:
+VERSION := $(shell sed -n '1s/^[^(]*(\([^)]*\)).*/\1/p' debian/changelog)
+
+all: pve-leilfs.8
+
+pve-leilfs.8: scripts/pve-leilfs debian/changelog
+	pod2man --utf8 --section=8 --name=PVE-LEILFS --center="LeilFS storage plugin for Proxmox VE" \
+		--release="$(PACKAGE) $(VERSION)" scripts/pve-leilfs > $@.tmp
+	mv $@.tmp $@
 
 .PHONY: install
-install:
-	install -d $(PLUGINDIR) $(JSDIR) $(HELPERDIR)
+install: all
+	install -d $(PLUGINDIR) $(JSDIR) $(HELPERDIR) $(SBINDIR) $(MAN8DIR)
 	install -m 0644 src/PVE/Storage/Custom/LeilFSPlugin.pm $(PLUGINDIR)/
 	install -m 0644 www/leilfs-storage.js $(JSDIR)/
 	install -m 0755 scripts/webui-hook scripts/cleanup-mounts $(HELPERDIR)/
+	install -m 0755 scripts/pve-leilfs $(SBINDIR)/
+	install -m 0644 pve-leilfs.8 $(MAN8DIR)/
 
 # t/plugin.t and t/api.t need the Perl modules of Proxmox VE and t/webform.js
 # needs Node.js. Each is skipped where its requirement is missing.
@@ -32,9 +43,16 @@ check:
 check-browser:
 	node t/browser/form.test.js
 
+# The plugin on two Proxmox VE nodes with a LeilFS, in privileged containers.
+# Needs Docker, see t/proxmox/README.md.
+.PHONY: check-proxmox
+check-proxmox:
+	t/proxmox/run
+
 .PHONY: deb
 deb:
 	dpkg-buildpackage -b -us -uc
 
 .PHONY: clean
 clean:
+	rm -f pve-leilfs.8 pve-leilfs.8.tmp

@@ -22,7 +22,13 @@ Description: LeilFS storage plugin for Proxmox VE
  (raw, qcow2, vmdk), container volumes, ISO images, container templates,
  backups and snippets, and it is shared, so guests can be migrated live.
  .
- The package also adds the form for this storage type to the web interface.
+ A storage can set the goal and the trash time of its files, show the quota
+ of its folder as its size, and have snapshots and linked clones of raw
+ images, which LeilFS makes without copying data.
  .
- leil-mount is part of the LeilFS client, which is not a dependency of this
- package. Install it on every node that uses the storage.
+ The package also adds the form for this storage type to the web interface,
+ and the command pve-leilfs, which reports the state of the storages of a
+ node.
+ .
+ leil-mount and the leil tool are part of the LeilFS client, which is not a
+ dependency of this package. Install it on every node that uses the storage.

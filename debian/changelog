@@ -1,3 +1,49 @@
+libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
+
+  * New command "pve-leilfs remount <storage>": mount a storage again on a
+    node with the settings it has now, after a change of master, port,
+    password or mount options. It checks first, unmounts only a storage
+    that nothing uses, and holds the mount lock throughout. A node says
+    once when a storage is mounted with earlier settings; nothing is
+    unmounted by itself.
+  * Replace a mount whose process is gone ("Transport endpoint is not
+    connected") with a new one. A mount that does not answer, for example
+    while the master is away, is left alone.
+  * New setting "password" for exports of the master with a password. It is
+    kept in /etc/pve/priv/storage/<ID>.pw, not in storage.cfg, and passed to
+    leil-mount as a file.
+  * New settings "lfsgoal" and "lfstrashtime": goal, also by content type,
+    and trash time of new files of a storage.
+  * New setting "lfsquota": report the directory quota of the mounted folder
+    as the size of the storage.
+  * New setting "lfssnapshots": snapshots and linked clones of raw images,
+    made as copies that share their data on LeilFS (leil makesnapshot).
+    A copy that would bring the folder over its hard quota is refused,
+    because guests would get write errors after it.
+    Tried with LeilFS 5.13.0 and Proxmox VE 9.3.1 in containers, not yet on
+    real servers, see TESTING.md.
+  * Order the mount after remote-fs-pre.target, so that servers of LeilFS on
+    the same node can be stopped after it. The user guide has the setting
+    for these servers.
+  * New command "pve-leilfs status", which reports the state of the LeilFS
+    storages of a node and changes nothing.
+  * Accept the content type "import" and the settings format, preallocation,
+    bwlimit, content-dirs, create-base-path, create-subdirs and mkdir, as
+    the NFS storage type does.
+  * A password among the mount options (sfspassword, sfsmd5pass) is refused
+    when a storage is added or changed. A storage that has one keeps
+    working, with a warning.
+  * Refuse mount options that are only for /etc/fstab, such as nofail,
+    defaults and _netdev, when a storage is added or changed. leil-mount does
+    not mount with them, so the storage went offline with the next mount.
+  * Web interface: fields for the password, with a box to remove it, and,
+    as advanced settings, for goal, trash time, quota and snapshots.
+  * Ship the user guide, docs/USER-GUIDE.md.
+  * New tests in t/proxmox: the storage plugin tests of Proxmox VE and tests
+    of this plugin, on two nodes and a LeilFS in containers.
+
+ -- Leil Storage OÜ <support@leil.io>  Mon, 28 Dec 2026 18:00:00 +0200
+
 libpve-storage-custom-leilfs-perl (0.2.0) trixie; urgency=medium
 
   * New implementation of the storage plugin for Proxmox VE 9 (storage API

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+[Unit]
+Description=Prepare this container as a Proxmox VE node
+Before=pve-cluster.service ssh.service pvedaemon.service pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/test-node-prepare
+
+[Install]
+WantedBy=multi-user.target

@@ -58,7 +58,7 @@ like($INC{'PVE/Storage/Custom/LeilFSPlugin.pm'}, qr{/src/PVE/}, 'testing the plu
 
 my $node = PVE::INotify::nodename();
 my $tmp = tempdir('leilfs-api-XXXXXX', TMPDIR => 1, CLEANUP => 1);
-make_path("$tmp/bin", "$tmp/state", "$tmp/lock");
+make_path("$tmp/bin", "$tmp/state", "$tmp/lock", "$tmp/priv");
 
 my $mounts_file = "$tmp/mounts";
 my $mount_log = "$tmp/leil-mount.log";
@@ -93,8 +93,14 @@ grep -v " \$1 fuse " $mounts_file > $mounts_file.new
 mv $mounts_file.new $mounts_file
 EOF
 
+my $leil_log = "$tmp/leil.log";
+write_file("$tmp/bin/leil", "#!/bin/sh\necho \"\$*\" >> $leil_log\n", 0755);
+
 # The storage configuration of this test, as the text of storage.cfg
 my $storage_cfg = '';
+
+# Whether a master that a storage is changed to answers.
+my $master_answers = 1;
 
 {
     no warnings qw(once redefine);
@@ -104,6 +110,9 @@ my $storage_cfg = '';
     $PVE::Storage::Custom::LeilFSPlugin::UMOUNT = "$tmp/bin/umount";
     $PVE::Storage::Custom::LeilFSPlugin::STATE_DIR = "$tmp/state";
     $PVE::Storage::Custom::LeilFSPlugin::LOCK_DIR = "$tmp/lock";
+    $PVE::Storage::Custom::LeilFSPlugin::CRED_DIR = "$tmp/priv/storage";
+    @PVE::Storage::Custom::LeilFSPlugin::LEIL_TOOL_PATHS = ("$tmp/bin/leil");
+    *PVE::Network::tcp_ping = sub { return $master_answers };
     $PVE::Storage::Custom::LeilFSPlugin::SYSTEMD_RUNTIME_DIR = "$tmp/no-systemd";
 
     *PVE::ProcFSTools::parse_proc_mounts = sub {
@@ -248,7 +257,7 @@ for my $fixed ([path => '/mnt/other'], [lfssubfolder => '/x']) {
     ($res, $err) = call('update', { storage => 's1', $fixed->@* });
     isnt($err, '', "update refuses to change $fixed->[0]");
 }
-for my $options ('a;b', 'DEBUG', 'ro,nonempty', 'SfsPort=1') {
+for my $options ('a;b', 'DEBUG', 'ro,nonempty', 'SfsPort=1', 'nofail', 'ro,_netdev') {
     ($res, $err) = call('update', { storage => 's1', lfsoptions => $options });
     like($err, qr/lfsoptions '\Q$options\E' is not valid/, "update refuses lfsoptions '$options'");
 }
@@ -263,10 +272,26 @@ is(stored('s1')->{shared}, 1, 'and without the setting, the storage is shared ag
 
 # Status and images, as pvestatd and the guest tools use them
 
-my $info = PVE::Storage::storage_info(PVE::Storage::config());
+# The storage is mounted with the settings it was created with. It stays
+# that way, and says once how to change that: pve-leilfs remount.
+my $info;
+my @said;
+{
+    local $SIG{__WARN__} = sub { push @said, @_ };
+    $info = PVE::Storage::storage_info(PVE::Storage::config());
+}
 ok($info->{s1}->{active}, 'status: active');
 ok($info->{s1}->{shared}, 'status: shared');
-is(scalar(read_lines($mount_log)), 1, 'still mounted once');
+is_deeply(\@said, ["storage 's1': its settings changed since it was mounted on node '$node'. The mount keeps the earlier ones until the storage is mounted again: run 'pve-leilfs remount s1' on this node when no guest on it uses the storage, or reboot the node\n"],
+    'a storage that is mounted with earlier settings says so');
+PVE::Storage::storage_info(PVE::Storage::config()) for 1 .. 3;
+is(scalar(read_lines($mount_log)), 1, '... and is not mounted again by itself');
+ok(!-e $umount_log, '... or unmounted');
+
+ok(eval { $class->remount('s1', stored('s1')); 1 }, 'remount, as pve-leilfs remount does it') or diag($@);
+is((read_lines($mount_log))[-1], "-H 192.0.2.7 -P 9500 -S /pve $path", '... mounts with the new master and port');
+is_deeply([read_lines($umount_log)], [$path], '... after one unmount');
+unlink($umount_log);
 
 SKIP: {
     skip 'no /usr/bin/qemu-img', 6 if !-x '/usr/bin/qemu-img';
@@ -343,7 +368,7 @@ ok($info->{old2}->{active}, 'and the storage is mounted');
 ($res, $err) = call('update', {
     storage => 'old2',
     lfsmaster => 'sfs_master_1.local',
-    delete => 'lfsport,max-protected-backups,prune-backups',
+    delete => 'lfsport,lfsgoal,lfstrashtime,lfsquota,lfssnapshots,max-protected-backups,prune-backups',
     content => 'images',
     nodes => '',
     shared => '1',
@@ -363,12 +388,114 @@ call('delete', { storage => 'old2' });
     path => "$tmp/mnt/form1",
     shared => '1',
     lfsoptions => 'ro,cache=1',
+    password => 'Secret.1',
+    lfsgoal => 'ec_4_2',
+    lfstrashtime => '86400',
     type => 'leilfs',
     disable => '0',
     'prune-backups' => 'keep-all=1',
 });
 is($err, '', 'the request of the add form is accepted');
 call('delete', { storage => 'form1' });
+
+# Version 0.3: the password, and the settings for goals, quota and snapshots
+
+my $pw_file = "$tmp/priv/storage/pw1.pw";
+unlink($mount_log, $leil_log);
+($res, $err, $warnings) = call('create', {
+    type => 'leilfs',
+    storage => 'pw1',
+    path => "$tmp/mnt/pw1",
+    lfsmaster => 'leil-master.example.com',
+    password => 'Secret.1',
+    lfsgoal => 'default=2,backup=ec_8_2',
+    lfstrashtime => 3600,
+    lfsquota => 1,
+    lfssnapshots => 1,
+    content => 'images,backup,import',
+    format => 'qcow2',
+    preallocation => 'metadata',
+    bwlimit => 'migration=1000',
+});
+is($err, '', 'create with a password and the new settings') or diag($warnings);
+is_deeply([read_lines($pw_file)], ['sfspassword=Secret.1'], 'the password is in its file');
+unlike($storage_cfg, qr/Secret|password/, 'and not in the configuration');
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file $tmp/mnt/pw1"],
+    'the storage was mounted with the password file');
+is_deeply(
+    [read_lines($leil_log)],
+    [
+        "setgoal 2 $tmp/mnt/pw1 $tmp/mnt/pw1/images $tmp/mnt/pw1/import",
+        "setgoal ec_8_2 $tmp/mnt/pw1/dump",
+        "settrashtime 3600 $tmp/mnt/pw1 $tmp/mnt/pw1/dump $tmp/mnt/pw1/images $tmp/mnt/pw1/import",
+    ],
+    'goals and trash time were set',
+);
+($res, $err) = call('read', { storage => 'pw1' });
+ok(!exists($res->{password}), 'reading the storage does not give the password');
+is_deeply(
+    [$res->@{qw(lfsgoal lfstrashtime lfsquota lfssnapshots format preallocation)}],
+    ['default=2,backup=ec_8_2', 3600, 1, 1, 'qcow2', 'metadata'],
+    '... and gives the other settings',
+);
+
+for my $bad (
+    [password => 'two words'], [password => 'a,b'], [lfsgoal => 'ec-4-2'], [lfsgoal => 'rootdir=2'],
+    [lfstrashtime => -1], [lfstrashtime => 'soon'], [lfsquota => 'maybe'], [lfssnapshots => 2],
+    [lfsoptions => 'sfscfgfile=/etc/x'], [lfsoptions => 'askpassword'],
+) {
+    my ($key, $value) = $bad->@*;
+    ($res, $err) = call('update', { storage => 'pw1', $key => $value });
+    isnt($err, '', "update refuses $key=$value");
+    unlike($err, qr/two words|a,b/, '... without repeating a password');
+}
+is_deeply([read_lines($pw_file)], ['sfspassword=Secret.1'], 'the password is unchanged after all that');
+
+($res, $err) = call('update', { storage => 'pw1', password => 'Other/2' });
+is($err, '', 'update of the password');
+is_deeply([read_lines($pw_file)], ['sfspassword=Other/2'], '... is in the file');
+unlike($storage_cfg, qr/Other|password/, '... and not in the configuration');
+
+$master_answers = 0;
+($res, $err) = call('update', { storage => 'pw1', lfsmaster => '192.0.2.9' });
+is($err, '', 'a new master is accepted without asking the network: no node mounts with it by itself');
+ok(!eval { $class->remount('pw1', stored('pw1')); 1 }, 'remount refuses while that master does not answer');
+like($@, qr/^not touching the mount of storage 'pw1': the master 192\.0\.2\.9 does not answer on port 9421 /, '... and leaves the mount');
+$master_answers = 1;
+call('update', { storage => 'pw1', lfsmaster => 'leil-master.example.com' });
+
+for my $options ('sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd') {
+    ($res, $err) = call('update', { storage => 'pw1', lfsoptions => $options });
+    like($err, qr/lfsoptions: the mount option '\w+' is not accepted for a storage that is added or changed/,
+        'a password among the mount options is refused');
+    unlike($err, qr/Secret|0123abcd/, '... without repeating it');
+}
+ok(!defined(stored('pw1')->{lfsoptions}), '... and the options are unchanged');
+
+($res, $err) = call('update', { storage => 'pw1', delete => 'password,lfsgoal,lfstrashtime,lfsquota,lfssnapshots' });
+is($err, '', 'removal of the password and the new settings');
+ok(!-e $pw_file, 'the password file is gone');
+ok(!exists(stored('pw1')->{$_}), "$_ is gone") for qw(lfsgoal lfstrashtime lfsquota lfssnapshots);
+
+call('update', { storage => 'pw1', password => 'Secret.1' });
+($res, $err, $warnings) = call('delete', { storage => 'pw1' });
+is($err, '', 'removal of the storage');
+ok(!-e $pw_file, 'removes its password');
+
+# without the leil tool
+{
+    no warnings 'once';
+    local @PVE::Storage::Custom::LeilFSPlugin::LEIL_TOOL_PATHS = ("$tmp/nowhere/leil");
+    ($res, $err) = call('create', {
+        type => 'leilfs', storage => 'notool', path => "$tmp/mnt/notool", lfsmaster => 'm', lfssnapshots => 1,
+    });
+    like($err, qr/the LeilFS tool 'leil' is not installed on node '\Q$node\E' .* It is needed for snapshots of raw images \(lfssnapshots\)\./,
+        'a setting that needs the leil tool is refused without it');
+    ok(!stored('notool'), '... and nothing is stored');
+    ($res, $err) = call('create', { type => 'leilfs', storage => 'notool', path => "$tmp/mnt/notool", lfsmaster => 'm' });
+    is($err, '', 'a storage that does not need it is accepted');
+    call('delete', { storage => 'notool' });
+}
 
 # Without leil-mount
 

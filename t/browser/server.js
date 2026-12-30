@@ -82,7 +82,7 @@ const pluginMetadata = {
     origin: 'custom',
     'display-name': 'LeilFS',
     content: {
-        supported: ['backup', 'images', 'iso', 'rootdir', 'snippets', 'vztmpl'],
+        supported: ['backup', 'images', 'import', 'iso', 'rootdir', 'snippets', 'vztmpl'],
         default: ['images', 'rootdir'],
     },
     schema: {},

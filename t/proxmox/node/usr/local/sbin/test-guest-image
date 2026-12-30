@@ -1,0 +1,57 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# Makes a small Debian image with the QEMU guest agent, for the tests that
+# need a guest that runs. Usage: test-guest-image <file.qcow2>
+
+set -euo pipefail
+
+target=$1
+[ ! -s "$target" ] || exit 0
+
+work=$(mktemp -d /srv/guest-image.XXXXXX)
+loop=
+cleanup() {
+    mountpoint -q "$work/root/proc" && umount "$work/root/proc"
+    mountpoint -q "$work/root" && umount "$work/root"
+    [ -z "$loop" ] || losetup -d "$loop"
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+truncate -s 2G "$work/disk.raw"
+printf 'label: dos\nstart=2048, type=83, bootable\n' | sfdisk -q "$work/disk.raw"
+dd if=/usr/lib/syslinux/mbr/mbr.bin of="$work/disk.raw" bs=440 count=1 conv=notrunc status=none
+loop=$(losetup --find --show --offset $((2048 * 512)) "$work/disk.raw")
+mkfs.ext4 -q -L root "$loop"
+mkdir "$work/root"
+mount "$loop" "$work/root"
+
+debootstrap --variant=minbase \
+    --include=systemd-sysv,linux-image-cloud-amd64,qemu-guest-agent,util-linux,e2fsprogs,fdisk,mawk \
+    trixie "$work/root" http://deb.debian.org/debian
+echo 'LABEL=root / ext4 defaults 0 1' > "$work/root/etc/fstab"
+echo guest > "$work/root/etc/hostname"
+systemctl --root="$work/root" enable qemu-guest-agent.service 2>/dev/null || true
+systemctl --root="$work/root" mask systemd-networkd-wait-online.service apt-daily.timer \
+    apt-daily-upgrade.timer man-db.timer 2>/dev/null
+rm -rf "$work/root/var/cache/apt/archives" "$work/root/var/lib/apt/lists"
+
+mkdir -p "$work/root/boot/extlinux"
+kernel=$(basename "$work"/root/boot/vmlinuz-*)
+cat > "$work/root/boot/extlinux/extlinux.conf" <<CONF
+default linux
+timeout 1
+label linux
+  linux /boot/$kernel
+  initrd /boot/${kernel/vmlinuz/initrd.img}
+  append root=LABEL=root ro quiet console=ttyS0 mitigations=off
+CONF
+extlinux --install "$work/root/boot/extlinux" 2>/dev/null
+
+umount "$work/root"
+losetup -d "$loop"
+loop=
+qemu-img convert -O qcow2 "$work/disk.raw" "$target.part"
+mv "$target.part" "$target"

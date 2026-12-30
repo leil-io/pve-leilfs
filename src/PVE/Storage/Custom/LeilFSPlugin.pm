@@ -15,6 +15,8 @@ use warnings;
 
 use Cwd ();
 use Digest::SHA ();
+use Errno ();
+use File::Basename ();
 use File::Path ();
 use Time::HiRes ();
 
@@ -38,6 +40,9 @@ use constant {
 
     LOCK_TIMEOUT => 30, # seconds to wait for another mount attempt on the same path
     UMOUNT_TIMEOUT => 10,
+    TOOL_TIMEOUT => 20, # seconds a command of the leil tool may run
+    QUOTA_TIMEOUT => 5, # ... and the one that pvestatd waits for
+    PROBE_TIMEOUT => 2, # seconds to wait for an answer of the mount
 };
 
 # The package variables below are only changed by the test suite.
@@ -62,7 +67,25 @@ our @LEIL_MOUNT_PATHS = (
     '/usr/local/bin/sfsmount',
 );
 
+# The tool for goals, trash times, quotas and snapshots, looked up like the
+# mount program.
+our @LEIL_TOOL_PATHS = (
+    '/usr/bin/leil',
+    '/usr/local/bin/leil',
+);
+
 our $UMOUNT = '/bin/umount';
+
+# The password of a storage is kept here, as for the other storage types of
+# Proxmox VE: on the cluster file system, readable by root only.
+our $CRED_DIR = '/etc/pve/priv/storage';
+
+# Seconds for which the quota of a folder is remembered, see status().
+our $QUOTA_CACHE_TIME = 60;
+
+# Seconds before something that failed in the background is tried again:
+# setting goals, and mounting again over a mount whose process is gone.
+our $RETRY_INTERVAL = 60;
 
 # systemd-run puts leil-mount into a unit of its own, see scope_command().
 # The directory exists if systemd is the service manager of the system.
@@ -104,7 +127,8 @@ my %REFUSED_OPTIONS = map { $_ => 1 } qw(
 
 # The options of the list that start with 'sfs' are refused under any other
 # prefix that ends in 'fs' too, should a client take them under one.
-my $REFUSED_PREFIXED_RE = qr/^[a-z]*fs(?:cfgfile|debug|delayedinit|meta|master|port|subfolder)\z/;
+my $REFUSED_PREFIXED_RE =
+    qr/^[a-z]*fs(?:askpassword|cfgfile|debug|delayedinit|meta|master|port|subfolder)\z/;
 
 sub option_is_refused {
     my ($name) = @_;
@@ -112,6 +136,27 @@ sub option_is_refused {
     $name = lc($name);
     return $REFUSED_OPTIONS{$name} || $name =~ $REFUSED_PREFIXED_RE ? 1 : 0;
 }
+
+# Options that are only for lines of /etc/fstab. mount(8) and systemd read
+# them there and keep them from the program that mounts. leil-mount does not
+# know them and does not mount with them, so a storage that has one goes
+# offline with the next mount, long after somebody has set the option. All
+# options whose name starts with 'x-' are of this kind too.
+my %FSTAB_OPTIONS = map { $_ => 1 } qw(
+    _netdev auto bg comment defaults fail fg group noauto nofail nouser owner user users
+);
+
+sub option_is_for_fstab {
+    my ($name) = @_;
+
+    $name = lc($name);
+    return $FSTAB_OPTIONS{$name} || $name =~ m/^x-/ ? 1 : 0;
+}
+
+# These options carry the password of the master: 'sfspassword' and
+# 'sfsmd5pass', under any prefix that ends in 'fs' or without one. Not every
+# option whose name ends that way does: 'sfsdonotrememberpassword' is a switch.
+my $PASSWORD_OPTION_RE = qr/^(?:[a-z]*fs)?(?:password|md5pass)\z/;
 
 # Regular expressions for the settings, without anchors. The same expressions
 # are in www/leilfs-storage.js.
@@ -122,6 +167,25 @@ my $OPTION_RE = '[A-Za-z][A-Za-z0-9_.-]*(?:=[A-Za-z0-9_.:/\@%+-]+)?';
 # one part of a host name: as in DNS, and with '_', which host names in use have
 my $HOST_LABEL_RE = '[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?';
 my $HOST_NAME_RE = "$HOST_LABEL_RE(?:\\.$HOST_LABEL_RE)*";
+
+# A password goes into a file of options for leil-mount, one option per line.
+# Left out are the characters that could end the option or the line there, or
+# that such a file may treat in a special way: spaces, ',', '#', quotes and '\'.
+my $PASSWORD_RE = '[\x21\x24-\x26\x28-\x2b\x2d-\x5b\x5d-\x7e]{1,256}';
+
+# The name of a goal, as LeilFS defines it.
+my $GOAL_NAME_RE = '[A-Za-z0-9_]{1,32}';
+# What a goal can be set for apart from 'default': the directories of the
+# content types. Volumes of containers are in the directory of 'images'.
+my @GOAL_KEYS = qw(default images iso vztmpl backup snippets import);
+
+# The name of a snapshot, as Proxmox VE defines it for its guests.
+my $SNAPSHOT_NAME_RE = '[A-Za-z][A-Za-z0-9_-]{1,39}';
+
+my $MAX_TRASHTIME = 4294967295;
+
+# The content types whose volumes are images of guests, in the directory of 'images'.
+my %GUEST_VTYPE = map { $_ => 1 } qw(images rootdir vm-vol ct-vol vm-state);
 
 my $MAX_PATH_LENGTH = 1024;
 my $MAX_OPTIONS_LENGTH = 1024;
@@ -152,8 +216,8 @@ my sub printable {
 my sub mask_passwords {
     my ($text) = @_;
 
-    # any option whose name ends like the two that leil-mount has for it
-    return $text =~ s/\b([a-z]*(?:password|md5pass))([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
+    # the two options that leil-mount has for it, under any prefix that ends in 'fs'
+    return $text =~ s/\b((?:[a-z]*fs)?(?:password|md5pass))([ \t]*=[ \t]*)[^,\s'"]*/$1$2***/gir;
 }
 
 # The same as printable() for the mount options, which can hold the password.
@@ -293,8 +357,9 @@ sub parse_options {
 
         for my $option (split(/,/, $word, -1)) {
             $invalid->("it has an empty option") if $option eq '';
-            $invalid->("'" . printable_options($option) . "' is not of the form 'name' or 'name=value'")
-                if $option !~ m/^$OPTION_RE\z/;
+            $invalid->(
+                "'" . printable_options($option) . "' is not of the form 'name' or 'name=value'")
+                if $option !~ m/^$OPTION_RE\z/ && lc($option) ne '_netdev';
             push @options, $option;
         }
     }
@@ -304,7 +369,8 @@ sub parse_options {
     return @options;
 }
 
-# Like parse_options(), and dies if one of the options is refused.
+# Like parse_options(), and dies if one of the options is refused, or is one
+# that leil-mount cannot know.
 sub assert_valid_options {
     my ($value) = @_;
 
@@ -318,9 +384,99 @@ sub assert_valid_options {
             . join(', ', sort keys %REFUSED_OPTIONS)
             . ", in upper or lower case)\n"
             if option_is_refused($name);
+
+        die "lfsoptions '"
+            . printable_options($value)
+            . "' is not valid: '$name' is an option for /etc/fstab, which leil-mount does not know."
+            . " Leave it out: Proxmox VE mounts the storage by itself, and a node also starts"
+            . " without it\n"
+            if option_is_for_fstab($name);
     }
 
     return @options;
+}
+
+sub assert_valid_password {
+    my ($password) = @_;
+
+    # never repeat the value
+    die "the password is not valid: use 1 to 256 letters, digits and punctuation characters,"
+        . " without spaces and without the characters , # \" ' \\\n"
+        if $password !~ m/^$PASSWORD_RE\z/;
+
+    return $password;
+}
+
+# Returns the goals of 'lfsgoal' as a hash from 'default' or a content type to
+# the name of the goal. The setting is one name, which is the default, or a
+# list such as 'default=2,backup=ec_4_2'.
+sub parse_goals {
+    my ($value) = @_;
+
+    my $invalid = sub {
+        die "lfsgoal '" . printable($value) . "' is not valid: $_[0]\n";
+    };
+
+    $invalid->("it is too long") if length($value) > $MAX_OPTIONS_LENGTH;
+
+    my $goals = {};
+    for my $part (split(/,/, $value, -1)) {
+        my ($key, $name) = $part =~ m/=/ ? split(/=/, $part, 2) : ('default', $part);
+
+        $invalid->("it has an empty part") if $part eq '';
+        $invalid->(
+            "'" . printable($key) . "' is not 'default' or one of the content types "
+                . join(', ', @GOAL_KEYS[1 .. $#GOAL_KEYS]))
+            if !grep { $key eq $_ } @GOAL_KEYS;
+        $invalid->("'" . printable($name) . "' is not the name of a goal (up to 32 letters,"
+                . " digits and '_')")
+            if $name !~ m/^$GOAL_NAME_RE\z/;
+        $invalid->("it sets the goal for '$key' twice") if exists($goals->{$key});
+
+        $goals->{$key} = $name;
+    }
+    $invalid->("it has no goal") if !%$goals;
+
+    return $goals;
+}
+
+sub assert_valid_trashtime {
+    my ($seconds) = @_;
+
+    die "lfstrashtime '" . printable($seconds) . "' is not a number of seconds from 0 to"
+        . " $MAX_TRASHTIME\n"
+        if $seconds !~ m/^(?:0|[1-9][0-9]{0,9})\z/ || $seconds > $MAX_TRASHTIME;
+
+    return int($seconds);
+}
+
+sub assert_valid_snapshot_name {
+    my ($name) = @_;
+
+    die "snapshot name '" . printable($name // '') . "' is not valid\n"
+        if !defined($name) || $name !~ m/^$SNAPSHOT_NAME_RE\z/;
+
+    return $name;
+}
+
+# For a storage that is added or changed: the password belongs into the
+# setting 'password'. Among the mount options it is in /etc/pve/storage.cfg
+# and on the command line of leil-mount, where every user of a node can read
+# it. A storage that has it there from an earlier version keeps working.
+sub assert_no_password_option {
+    my ($value) = @_;
+
+    for my $option (parse_options($value)) {
+        my ($name) = split(/=/, $option, 2);
+        die "lfsoptions: the mount option '$name' is not accepted for a storage that is added or"
+            . " changed. Set the password of the master with the setting 'password' instead,"
+            . " where it is not readable for every user of a node, and take the option out in"
+            . " the same step: pvesm set <ID> --password --lfsoptions <the other options>, or"
+            . " --delete lfsoptions if there are no others.\n"
+            if lc($name) =~ $PASSWORD_OPTION_RE;
+    }
+
+    return;
 }
 
 sub assert_valid_config {
@@ -331,8 +487,64 @@ sub assert_valid_config {
     assert_valid_port($scfg->{lfsport}) if defined($scfg->{lfsport});
     assert_valid_subfolder($scfg->{lfssubfolder}) if defined($scfg->{lfssubfolder});
     assert_valid_options($scfg->{lfsoptions}) if defined($scfg->{lfsoptions});
+    parse_goals($scfg->{lfsgoal}) if defined($scfg->{lfsgoal});
+    assert_valid_trashtime($scfg->{lfstrashtime}) if defined($scfg->{lfstrashtime});
 
     return;
+}
+
+# The password of the master
+#
+# It is the sensitive setting 'password': Proxmox VE hands it to the hooks of
+# this plugin and never writes it to /etc/pve/storage.cfg. It is kept as a
+# file of options for leil-mount, which gets the name of the file with '-c'.
+# That way the password is neither in the configuration that every user with
+# access to the storage can read, nor in the process list of the nodes.
+
+sub credentials_file {
+    my ($storeid) = @_;
+
+    PVE::JSONSchema::parse_storage_id($storeid); # dies unless it is safe as a file name
+    return "$CRED_DIR/$storeid.pw";
+}
+
+my sub set_password {
+    my ($storeid, $password) = @_;
+
+    assert_valid_password($password);
+    my $file = credentials_file($storeid);
+
+    mkdir($CRED_DIR);
+    PVE::Tools::file_set_contents($file, "sfspassword=$password\n", 0600);
+
+    return;
+}
+
+my sub delete_password {
+    my ($storeid) = @_;
+
+    my $file = credentials_file($storeid);
+    unlink($file) or $!{ENOENT} or die "unable to remove '$file' - $!\n";
+
+    return;
+}
+
+# Returns the file with the password of the storage and its contents, or
+# nothing if the storage has no password. Dies if the file holds anything but
+# the one option that this plugin writes: leil-mount would take other options
+# from it that nobody checked.
+my sub read_credentials {
+    my ($storeid) = @_;
+
+    my $file = credentials_file($storeid);
+    return if !-e $file;
+
+    my $content = PVE::Tools::file_get_contents($file, 4096);
+    die "the password file '$file' has unexpected contents - set the password again with:"
+        . " pvesm set $storeid --password\n"
+        if $content !~ m/^sfspassword=$PASSWORD_RE\n?\z/;
+
+    return ($file, $content);
 }
 
 # leil-mount
@@ -350,28 +562,100 @@ sub find_leil_mount {
         . " and $last). Install the LeilFS client on every node that uses this storage.\n";
 }
 
-# Returns the command as a list of arguments. It is run without a shell, and
-# no argument can start with '-' unless this function put it there.
+# Returns the arguments for leil-mount as a list, and a checksum of everything
+# that decides how the storage gets mounted. No argument can start with '-'
+# unless this function put it there.
 #
-#   leil-mount -H <master> -P <port> -S <subfolder> -o <option> ... <path>
-sub mount_command {
-    my ($scfg) = @_;
+#   -H <master> -P <port> -S <subfolder> -c <password file> -o <option> ... <path>
+#
+# Without $storeid, the storage is taken to have no password.
+sub mount_arguments {
+    my ($scfg, $storeid) = @_;
 
     my $path = assert_valid_path($scfg->{path});
 
-    my @cmd = (find_leil_mount());
+    my @args;
 
-    push @cmd, '-H', assert_valid_master($scfg->{lfsmaster}) if defined($scfg->{lfsmaster});
-    push @cmd, '-P', assert_valid_port($scfg->{lfsport} // DEFAULT_PORT);
-    push @cmd, '-S', normalize_subfolder($scfg->{lfssubfolder})
+    push @args, '-H', assert_valid_master($scfg->{lfsmaster}) if defined($scfg->{lfsmaster});
+    push @args, '-P', assert_valid_port($scfg->{lfsport} // DEFAULT_PORT);
+    push @args, '-S', normalize_subfolder($scfg->{lfssubfolder})
         if defined($scfg->{lfssubfolder});
-    if (defined($scfg->{lfsoptions})) {
-        push @cmd, '-o', $_ for assert_valid_options($scfg->{lfsoptions});
+
+    my @options = defined($scfg->{lfsoptions}) ? assert_valid_options($scfg->{lfsoptions}) : ();
+
+    my ($password_file, $credentials) = defined($storeid) ? read_credentials($storeid) : ();
+    if (defined($password_file)) {
+        die "the storage has a password, and '$_' among its mount options - remove one of"
+            . " them\n"
+            for grep { lc($_) =~ $PASSWORD_OPTION_RE } map { (split(/=/, $_, 2))[0] } @options;
+        push @args, '-c', $password_file;
     }
 
-    push @cmd, $path;
+    push @args, '-o', $_ for @options;
+    push @args, $path;
 
-    return \@cmd;
+    my $signature = Digest::SHA::sha1_hex(join("\0", @args, $credentials // ''));
+
+    return (\@args, $signature);
+}
+
+# Returns the command as a list of arguments. It is run without a shell.
+#
+#   leil-mount -H <master> -P <port> -S <subfolder> -o <option> ... <path>
+sub mount_command {
+    my ($scfg, $storeid) = @_;
+
+    my ($args) = mount_arguments($scfg, $storeid);
+
+    return [find_leil_mount(), $args->@*];
+}
+
+# The leil tool
+
+# $purpose says what the tool is needed for, for the error message.
+sub find_leil_tool {
+    my ($purpose) = @_;
+
+    for my $program (@LEIL_TOOL_PATHS) {
+        return $program if -f $program && -x _;
+    }
+
+    my $node = PVE::INotify::nodename();
+    my @places = @LEIL_TOOL_PATHS;
+    my $last = pop @places;
+    die "the LeilFS tool 'leil' is not installed on node '$node' (looked for "
+        . join(', ', @places)
+        . " and $last). It is needed $purpose.\n";
+}
+
+# Runs a command of the tool without a shell and returns the lines it printed.
+# The caller makes sure that no argument can be taken for an option.
+my sub run_leil {
+    my ($purpose, $timeout, @args) = @_;
+
+    my $tool = find_leil_tool($purpose);
+
+    my @lines;
+    eval {
+        PVE::Tools::run_command(
+            [$tool, @args],
+            timeout => $timeout,
+            errmsg => "leil $args[0] failed",
+            outfunc => sub { push @lines, $_[0] },
+            errfunc => sub { },
+        );
+    };
+    if (my $err = $@) {
+        # as for leil-mount, without the command line
+        die "leil $args[0] did not finish within ${timeout}s\n" if $err =~ m/got timeout/;
+        $err =~ s/^command '.*' failed: /leil $args[0] failed: /s;
+        # makesnapshot prints why it failed among its other output, not as an error
+        my ($reason) = map { m/\breturned error status \d+: (.*\S)/ ? $1 : () } @lines;
+        $err =~ s/\s*\z/' - ' . printable($reason) . "\n"/e if defined($reason);
+        die $err;
+    }
+
+    return @lines;
 }
 
 # The name of the systemd scope for the mount on $path, for example
@@ -401,6 +685,11 @@ sub uses_systemd {
 # guests. So the process gets a scope unit of its own, as Proxmox VE does for
 # the FUSE process of its ESXi storage. On shutdown, systemd stops the scope
 # after the guests and before the network.
+#
+# remote-fs-pre.target is there for services that remote file systems need. If
+# the servers of LeilFS run on the node itself and are ordered before that
+# target (see the user guide), they are stopped after the scope, and not under
+# running guests. Without such a service the target has no effect.
 sub scope_command {
     my ($storeid, $path) = @_;
 
@@ -413,7 +702,7 @@ sub scope_command {
         '--scope',
         '--unit=' . scope_unit_name($path),
         "--description=LeilFS mount of Proxmox VE storage '$storeid' on $path",
-        '--property=After=network-online.target',
+        '--property=After=network-online.target remote-fs-pre.target',
         '--property=Before=pve-guests.service pve-ha-lrm.service',
         '--',
     );
@@ -535,6 +824,8 @@ my sub mount_lock_file {
     return "$LOCK_DIR/pve-leilfs-" . Digest::SHA::sha1_hex($path) . ".lock";
 }
 
+my $MOUNT_WHILE_LOCKED;
+
 # Mounts the storage unless it is mounted. The lock makes sure that two
 # processes of this node, for example pvestatd and an API worker, cannot both
 # find the path unmounted and both run leil-mount.
@@ -543,58 +834,71 @@ my sub leilfs_mount {
 
     my $path = assert_valid_path($scfg->{path});
 
+    my $mounted = 0;
     PVE::Tools::lock_file(
         mount_lock_file($path),
         LOCK_TIMEOUT,
         sub {
             return if leilfs_is_mounted($path); # read again, now that we hold the lock
-
-            PVE::JSONSchema::parse_storage_id($storeid);
-
-            # name the storage for a setting that is not accepted, such as a
-            # refused mount option of a storage that an earlier version added
-            eval { assert_valid_config($scfg) };
-            die "unable to mount storage '$storeid': $@" if $@;
-
-            my $cmd = [scope_command($storeid, $path), mount_command($scfg)->@*];
-
-            $class->config_aware_base_mkdir($scfg, $path);
-            assert_mountable_directory($storeid, $path);
-
-            eval { wait_for_scope_exit($path) };
-            die "unable to mount storage '$storeid' on '$path': $@" if $@;
-
-            my @output;
-            my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };
-            eval {
-                PVE::Tools::run_command(
-                    $cmd,
-                    timeout => $MOUNT_TIMEOUT,
-                    errmsg => 'leil-mount failed',
-                    outfunc => $collect,
-                    errfunc => $collect,
-                );
-            };
-            my $err = $@;
-
-            chomp $err;
-            $err = error_without_command($err, $cmd) if $err;
-
-            # Only the mount table tells whether the file system is there: a
-            # program that goes on in the background can exit before it is.
-            return if wait_for_mount($path, $err ? 0 : $MOUNT_WAIT);
-
-            $err ||= "leil-mount exited without an error, but nothing is mounted on '$path'";
-            # the last lines that leil-mount printed, should it repeat its options
-            my @last = map { mask_passwords($_) } (@output > 3 ? @output[-3 .. -1] : @output);
-            $err .= ' - ' . join(' / ', @last) if @last;
-            die "unable to mount storage '$storeid' on '$path': $err\n";
+            $mounted = 1;
+            $MOUNT_WHILE_LOCKED->($class, $storeid, $scfg);
         },
     );
     die $@ if $@;
 
-    return;
+    # whether this process mounted it, or another one did in the meantime
+    return $mounted;
 }
+
+# Mounts the storage, which is not mounted. The caller holds the lock of the
+# mount point.
+$MOUNT_WHILE_LOCKED = sub {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $path = assert_valid_path($scfg->{path});
+
+    PVE::JSONSchema::parse_storage_id($storeid);
+
+    # name the storage for a setting that is not accepted, such as a
+    # refused mount option of a storage that an earlier version added
+    my $cmd = eval {
+        assert_valid_config($scfg);
+        [scope_command($storeid, $path), mount_command($scfg, $storeid)->@*];
+    };
+    die "unable to mount storage '$storeid': $@" if $@;
+
+    $class->config_aware_base_mkdir($scfg, $path);
+    assert_mountable_directory($storeid, $path);
+
+    eval { wait_for_scope_exit($path) };
+    die "unable to mount storage '$storeid' on '$path': $@" if $@;
+
+    my @output;
+    my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };
+    eval {
+        PVE::Tools::run_command(
+            $cmd,
+            timeout => $MOUNT_TIMEOUT,
+            errmsg => 'leil-mount failed',
+            outfunc => $collect,
+            errfunc => $collect,
+        );
+    };
+    my $err = $@;
+
+    chomp $err;
+    $err = error_without_command($err, $cmd) if $err;
+
+    # Only the mount table tells whether the file system is there: a
+    # program that goes on in the background can exit before it is.
+    return if wait_for_mount($path, $err ? 0 : $MOUNT_WAIT);
+
+    $err ||= "leil-mount exited without an error, but nothing is mounted on '$path'";
+    # the last lines that leil-mount printed, should it repeat its options
+    my @last = map { mask_passwords($_) } (@output > 3 ? @output[-3 .. -1] : @output);
+    $err .= ' - ' . join(' / ', @last) if @last;
+    die "unable to mount storage '$storeid' on '$path': $err\n";
+};
 
 # Unmounts $path if a LeilFS mount is on it. Returns whether it was mounted.
 # Under the lock of the mount point, so that it cannot run into a mount that
@@ -625,7 +929,89 @@ sub leilfs_unmount {
     return $unmounted;
 }
 
+# Asks the file system on $path for the directory itself, in a child process
+# that is given up after a timeout: a mount whose master does not answer can
+# block for a long time. Returns 0 if it answered, the error number if it
+# answered with an error, and undef if it did not answer in time.
+sub probe_mount {
+    my ($path) = @_;
+
+    my ($errno, $timed_out) = eval {
+        PVE::Tools::run_fork_with_timeout(PROBE_TIMEOUT, sub { return stat($path) ? 0 : $! + 0; });
+    };
+    return undef if $@ || $timed_out || !defined($errno);
+
+    return $errno;
+}
+
+# Only changed by the test suite.
+our $PROBE_MOUNT = \&probe_mount;
+
+# Whether the process that served the mount on $path is gone. The kernel then
+# answers every access with "Transport endpoint is not connected". Asked twice,
+# so that one odd answer is not enough. A mount that does not answer at all,
+# for example while its master is away, is not dead.
+sub mount_is_dead {
+    my ($path) = @_;
+
+    for my $try (1, 2) {
+        my $errno = $PROBE_MOUNT->($path);
+        return 0 if !defined($errno) || $errno != Errno::ENOTCONN;
+        Time::HiRes::usleep(300_000) if $try == 1;
+    }
+
+    return 1;
+}
+
+# Takes a mount without a process off $path, so that the storage can be
+# mounted again. Returns whether it did.
+#
+# Guests that had files open on the mount got errors from the moment the
+# process went away, and keep getting them: they have to be stopped and
+# started. 'umount' fails as long as they run, so the mount is then detached
+# with 'umount -l', which is safe here and only here: there is no process left
+# that could still write to the files.
+my sub remove_dead_mount {
+    my ($storeid, $path) = @_;
+
+    my $removed = 0;
+    PVE::Tools::lock_file(
+        mount_lock_file($path),
+        LOCK_TIMEOUT,
+        sub {
+            return if !leilfs_is_mounted($path) || !mount_is_dead($path);
+
+            my $quiet = sub { };
+            eval {
+                PVE::Tools::run_command(
+                    [$UMOUNT, $path],
+                    timeout => UMOUNT_TIMEOUT,
+                    outfunc => $quiet,
+                    errfunc => $quiet,
+                );
+            };
+            if ($@) {
+                PVE::Tools::run_command(
+                    [$UMOUNT, '-l', $path],
+                    timeout => UMOUNT_TIMEOUT,
+                    errmsg => "unable to detach the dead mount on '$path'",
+                    outfunc => $quiet,
+                );
+            }
+            $removed = 1;
+        },
+    );
+    die $@ if $@;
+
+    return $removed;
+}
+
 # Records of the mounts of this node
+#
+# The file of a storage has up to three lines: the mount point, the checksum
+# of mount_arguments() that it was mounted with, and the checksum of the goals
+# and the trash time that this node has set. Version 0.2 wrote the first line
+# only.
 
 my sub state_file {
     my ($storeid) = @_;
@@ -638,25 +1024,60 @@ my sub read_state_file {
     my ($file) = @_;
 
     open(my $fh, '<', $file) or return undef;
-    my $path = <$fh>;
+    chomp(my @lines = <$fh>);
     close($fh);
 
-    return undef if !defined($path);
-    chomp $path;
-    return $path;
+    return undef if !@lines;
+
+    my ($path, @checksums) = @lines;
+    my ($mount, $attributes) = map { ($_ // '') =~ m/^[0-9a-f]{40}\z/ ? $_ : '' } @checksums[0, 1];
+
+    return { path => $path, mount => $mount, attributes => $attributes };
+}
+
+my sub read_state {
+    my ($storeid) = @_;
+
+    my $file = eval { state_file($storeid) } // return undef;
+    return read_state_file($file);
 }
 
 # Never fails: a problem with the record must not take the storage offline.
-my sub note_mount {
-    my ($storeid, $path) = @_;
+my sub write_state {
+    my ($storeid, $state) = @_;
 
     eval {
-        my $file = state_file($storeid);
-        return if (read_state_file($file) // '') eq $path;
         File::Path::make_path($STATE_DIR);
-        PVE::Tools::file_set_contents($file, "$path\n");
+        PVE::Tools::file_set_contents(
+            state_file($storeid),
+            join("\n", $state->@{qw(path mount attributes)}) . "\n",
+        );
     };
-    warn "storage '$storeid': unable to record the mount on '$path' - $@" if $@;
+    warn "storage '$storeid': unable to record the mount on '$state->{path}' - $@" if $@;
+
+    return;
+}
+
+# Records that the storage is mounted on $path. $signature is the checksum of
+# the arguments it was mounted with if this process just mounted it. For a
+# mount that was there already and has no such record (mounted by version
+# 0.2, or the record got lost), the checksum of the current settings is taken.
+my sub note_mount {
+    my ($storeid, $path, $signature, $just_mounted) = @_;
+
+    my $old = read_state($storeid);
+    my $known = $old && $old->{path} eq $path;
+
+    return if $known && !$just_mounted && ($old->{mount} ne '' || !defined($signature));
+
+    write_state(
+        $storeid,
+        {
+            path => $path,
+            mount => $signature // '',
+            attributes => $known && !$just_mounted ? $old->{attributes} : '',
+        },
+    );
 
     return;
 }
@@ -727,7 +1148,7 @@ sub cleanup_stale_mounts {
         next if !defined(PVE::JSONSchema::parse_storage_id($storeid, 1)); # not our file
 
         my $file = "$STATE_DIR/$storeid";
-        my $path = read_state_file($file);
+        my $path = (read_state_file($file) // {})->{path};
 
         if (!defined($path) || !eval { assert_valid_path($path) }) {
             unlink($file);
@@ -778,6 +1199,7 @@ sub plugindata {
         iso => 1,
         backup => 1,
         snippets => 1,
+        import => 1,
     };
     # the volume types of guests are content types since API version 17
     $content->{$_} = 1 for api() >= 17 ? qw(vm-vol vm-state ct-vol) : ();
@@ -785,10 +1207,12 @@ sub plugindata {
     return {
         content => [$content, { images => 1, rootdir => 1 }],
         format => [{ raw => 1, qcow2 => 1, vmdk => 1 }, 'raw'],
-        'sensitive-properties' => {},
+        'sensitive-properties' => { password => 1 },
         # Only used by the form that Proxmox VE generates itself for plugins
         # without one (API version 17), should www/leilfs-storage.js not be loaded.
-        'advanced-properties' => { lfsoptions => 1 },
+        'advanced-properties' => {
+            map { $_ => 1 } qw(lfsoptions lfsgoal lfstrashtime lfsquota lfssnapshots)
+        },
         meta => { 'display-name' => 'LeilFS' },
     };
 }
@@ -822,12 +1246,46 @@ sub properties {
             description => "Comma-separated list of options for leil-mount, each of the"
                 . " form 'name' or 'name=value'. Every option is passed with its own '-o'."
                 . " Not allowed are "
-                . join(', ', sort keys %REFUSED_OPTIONS) . ".",
+                . join(', ', sort keys %REFUSED_OPTIONS)
+                . ", and options that are only for /etc/fstab, such as nofail.",
             type => 'string',
+        },
+        lfsgoal => {
+            title => "Goal",
+            description => "Name of the LeilFS goal (replication or erasure coding scheme)"
+                . " for new files of the storage. Either one name, or a list that sets it by"
+                . " content type, for example 'default=2,backup=ec_4_2'. Files that exist keep"
+                . " their goal.",
+            type => 'string',
+        },
+        lfstrashtime => {
+            title => "Trash Time",
+            description => "Seconds for which LeilFS keeps a deleted file of the storage"
+                . " before its space is freed, for new files. Files that exist keep theirs.",
+            type => 'integer',
+            minimum => 0,
+            maximum => $MAX_TRASHTIME,
+        },
+        lfsquota => {
+            title => "Size from Quota",
+            description => "Report the directory quota of the mounted folder as the size of"
+                . " the storage, instead of the size of the whole LeilFS.",
+            type => 'boolean',
+            default => 0,
+        },
+        lfssnapshots => {
+            title => "Snapshots of Raw Images",
+            description => "Allow snapshots and linked clones of raw images, which are made"
+                . " as copies that share their data on LeilFS ('leil makesnapshot').",
+            type => 'boolean',
+            default => 0,
         },
     };
 }
 
+# 'password' is the setting that the CIFS and other storage types of Proxmox
+# VE use too. The options from 'format' to 'mkdir' are the ones of the NFS
+# storage type, with the same meaning.
 sub options {
     return {
         path => { optional => 1, fixed => 1 },
@@ -835,10 +1293,22 @@ sub options {
         lfsport => { optional => 1 },
         lfssubfolder => { optional => 1, fixed => 1 },
         lfsoptions => { optional => 1 },
+        password => { optional => 1 },
+        lfsgoal => { optional => 1 },
+        lfstrashtime => { optional => 1 },
+        lfsquota => { optional => 1 },
+        lfssnapshots => { optional => 1 },
         nodes => { optional => 1 },
         shared => { optional => 1 },
         disable => { optional => 1 },
         content => { optional => 1 },
+        'content-dirs' => { optional => 1 },
+        format => { optional => 1 },
+        preallocation => { optional => 1 },
+        bwlimit => { optional => 1 },
+        'create-base-path' => { optional => 1 },
+        'create-subdirs' => { optional => 1 },
+        mkdir => { optional => 1 },
         'prune-backups' => { optional => 1 },
         'max-protected-backups' => { optional => 1 },
     };
@@ -863,16 +1333,43 @@ sub check_config {
 
 # Storage implementation
 
+# Whether the settings need the leil tool on the nodes.
+my sub needs_leil_tool {
+    my ($scfg) = @_;
+
+    return 'to set the goal of the storage (lfsgoal)' if defined($scfg->{lfsgoal});
+    return 'to set the trash time of the storage (lfstrashtime)'
+        if defined($scfg->{lfstrashtime});
+    return 'to read the quota of the storage (lfsquota)' if $scfg->{lfsquota};
+    return 'for snapshots of raw images (lfssnapshots)' if $scfg->{lfssnapshots};
+
+    return undef;
+}
+
 # Runs on the node that handles the request, before the storage is written to
 # the configuration. Dying here refuses the new storage with that message.
 sub on_add_hook {
-    my ($class, $storeid, $scfg, %param) = @_;
+    my ($class, $storeid, $scfg, %sensitive) = @_;
 
     assert_valid_config($scfg);
+    assert_no_password_option($scfg->{lfsoptions}) if defined($scfg->{lfsoptions});
+    assert_valid_password($sensitive{password}) if defined($sensitive{password});
 
     my $node = PVE::INotify::nodename();
     my $used_here = !$scfg->{disable} && (!$scfg->{nodes} || $scfg->{nodes}->{$node});
-    find_leil_mount() if $used_here;
+    if ($used_here) {
+        find_leil_mount();
+        if (my $purpose = needs_leil_tool($scfg)) {
+            find_leil_tool($purpose);
+        }
+    }
+
+    # last, so that a storage that is refused leaves nothing behind
+    if (defined($sensitive{password})) {
+        set_password($storeid, $sensitive{password});
+    } else {
+        delete_password($storeid); # of an earlier storage with this name
+    }
 
     return;
 }
@@ -882,12 +1379,40 @@ sub on_add_hook {
 # 'path' and 'lfssubfolder' cannot change. Settings that stay as they are, and
 # were accepted by an earlier version, do not keep other settings from being
 # changed.
+#
+# A node that has the storage mounted keeps its mount, and what it was mounted
+# with, until the storage is mounted again there: see remount().
 sub on_update_hook {
-    my ($class, $storeid, $update, %param) = @_;
+    my ($class, $storeid, $update, %sensitive) = @_;
 
     assert_valid_master($update->{lfsmaster}) if defined($update->{lfsmaster});
     assert_valid_port($update->{lfsport}) if defined($update->{lfsport});
-    assert_valid_options($update->{lfsoptions}) if defined($update->{lfsoptions});
+    if (defined($update->{lfsoptions})) {
+        assert_valid_options($update->{lfsoptions});
+        assert_no_password_option($update->{lfsoptions});
+    }
+    parse_goals($update->{lfsgoal}) if defined($update->{lfsgoal});
+    assert_valid_trashtime($update->{lfstrashtime}) if defined($update->{lfstrashtime});
+    assert_valid_password($sensitive{password}) if defined($sensitive{password});
+
+    my $old = eval { PVE::Storage::config()->{ids}->{$storeid} } // {};
+
+    my $node = PVE::INotify::nodename();
+    my $new = { $old->%*, $update->%* };
+    my $used_here = !$new->{disable} && (!$new->{nodes} || $new->{nodes}->{$node});
+    if ($used_here) {
+        if (my $purpose = needs_leil_tool($update)) {
+            find_leil_tool($purpose);
+        }
+    }
+
+    return if !exists($sensitive{password});
+
+    if (defined($sensitive{password})) {
+        set_password($storeid, $sensitive{password});
+    } else {
+        delete_password($storeid);
+    }
 
     return;
 }
@@ -915,6 +1440,9 @@ sub on_delete_hook {
             . "' - $err\n";
     }
 
+    eval { delete_password($storeid) };
+    warn "storage '$storeid': $@" if $@;
+
     return;
 }
 
@@ -932,6 +1460,102 @@ sub check_connection {
     return PVE::Network::tcp_ping($master, $port, 2);
 }
 
+# Said once per process and storage, not every few seconds.
+my $warned = {};
+
+my sub warn_once {
+    my ($storeid, $message) = @_;
+
+    return if $warned->{$storeid}->{$message}++;
+    warn "storage '$storeid': $message\n";
+
+    return;
+}
+
+# For what pvestatd would otherwise do every few seconds: may_try() is true
+# if $kind was not noted for $key within the last $RETRY_INTERVAL seconds.
+my $noted = {};
+
+my sub may_try {
+    my ($kind, $key) = @_;
+
+    my $last = $noted->{$kind}->{$key};
+    return !defined($last) || $last + $RETRY_INTERVAL <= time();
+}
+
+my sub note_try {
+    my ($kind, $key) = @_;
+
+    $noted->{$kind}->{$key} = time();
+    return 1;
+}
+
+# Quota
+
+my $quota_cache = {};
+
+# Asks LeilFS for the quota, see directory_quota().
+my sub read_quota {
+    my ($path, $purpose) = @_;
+
+    my @lines = run_leil($purpose, QUOTA_TIMEOUT, 'repquota', '-n', '-a', $path);
+
+    # The tool prints the path without symbolic links, with a '/' at the
+    # end if a subfolder is mounted.
+    my $parent = Cwd::realpath(File::Basename::dirname($path)) // '';
+    my $real = ($parent eq '/' ? '' : $parent) . '/' . File::Basename::basename($path);
+
+    for my $line (@lines) {
+        next if $line !~ m{^\s*Directory\s+(?:\Q$path\E|\Q$real\E)/?\s+(\S.*?)\s*\z};
+        # a limit that is not set can be 0 or '-'
+        die "the output of 'leil repquota' was not understood: '" . printable($line) . "'\n"
+            if $1 !~ m/^[+-]{2}\s+(\d+)\s+(?:\d+|-)\s+(\d+|-)\s+\d+\s+(?:\d+|-)\s+(?:\d+|-)\z/;
+        my ($used, $hard) = ($1 + 0, $2 eq '-' ? 0 : $2 + 0);
+        return $hard > 0 ? { used => $used, hard => $hard } : undef;
+    }
+
+    return undef;
+}
+
+=head3 directory_quota
+
+    my $quota = PVE::Storage::Custom::LeilFSPlugin::directory_quota($path);
+
+Returns the directory quota of C<$path> as a hash with C<used> and C<hard>,
+both in bytes, or undef if the directory has no quota. C<$path> has to be the
+mount point. Asks C<leil repquota>, at most once in C<$QUOTA_CACHE_TIME>
+seconds. Dies if the tool is missing, fails, or prints something else than
+leil-repquota(1) describes:
+
+    <type> <ID> <+ or - for bytes, + or - for inodes> <used bytes> <soft
+    limit> <hard limit> <used inodes> <soft limit> <hard limit>
+
+This lists all quotas and picks the one of the mount point (type 'Directory',
+its path as ID). C<leil repquota -d> on the mount point is no way to get it:
+if a subfolder is mounted, LeilFS (5.13.0) answers for the root of the whole
+file system.
+
+=cut
+
+sub directory_quota {
+    my ($path) = @_;
+
+    my $now = time();
+    my $cached = $quota_cache->{$path};
+    if ($cached && $cached->{time} + $QUOTA_CACHE_TIME > $now) {
+        die $cached->{error} if defined($cached->{error});
+        return $cached->{quota};
+    }
+
+    my $quota = eval { read_quota($path, 'to read the quota of the storage (lfsquota)') };
+    my $err = $@;
+
+    $quota_cache->{$path} = { time => $now, quota => $quota, error => $err || undef };
+    die $err if $err;
+
+    return $quota;
+}
+
 sub status {
     my ($class, $storeid, $scfg, $cache) = @_;
 
@@ -939,49 +1563,330 @@ sub status {
 
     return undef if !eval { leilfs_is_mounted($scfg->{path} // '', $cache->{mountdata}) };
 
-    return $class->SUPER::status($storeid, $scfg, $cache);
+    my ($total, $avail, $used, $active) = $class->SUPER::status($storeid, $scfg, $cache);
+    return undef if !defined($total);
+    return ($total, $avail, $used, $active) if !$scfg->{lfsquota};
+
+    # The quota of the folder is its size. No more of it is free than the
+    # whole file system has free.
+    my $quota = eval { directory_quota($scfg->{path}) };
+    if (my $err = $@) {
+        chomp $err;
+        warn_once($storeid,
+            "reporting the size of the whole file system instead of the quota - $err");
+    }
+    return ($total, $avail, $used, $active) if !$quota;
+
+    my $quota_used = $quota->{used} < $quota->{hard} ? $quota->{used} : $quota->{hard};
+    my $quota_avail = $quota->{hard} - $quota_used;
+    $quota_avail = $avail if $avail < $quota_avail;
+
+    return ($quota->{hard}, $quota_avail, $quota_used, $active);
 }
 
-# Said once per process and storage, not every few seconds.
-my $warned = {};
+# Goals and trash time
 
-# A storage can be mounted while its settings are not, or no longer, accepted:
-# mounted by an earlier version of this plugin, or changed in storage.cfg by
-# hand. Leave the mount to the guests that use it, and say what will happen.
-my sub warn_about_settings {
-    my ($storeid, $scfg) = @_;
+# Returns the directories that get a goal or the trash time, as a hash from
+# the directory to the name of its goal, which can be undef: the mount point
+# and the directories of the content types.
+my sub attribute_directories {
+    my ($class, $scfg) = @_;
 
-    return if eval { assert_valid_config($scfg); 1 };
+    my $goals = defined($scfg->{lfsgoal}) ? parse_goals($scfg->{lfsgoal}) : {};
 
-    chomp(my $err = $@);
-    return if $warned->{$storeid}->{$err}++;
+    my $dirs = { $scfg->{path} => $goals->{default} };
+    for my $vtype (sort keys %{ $scfg->{content} // {} }) {
+        my $key = $GUEST_VTYPE{$vtype} ? 'images' : $vtype;
+        my $dir = eval { $class->get_subdir($scfg, $key) } // next;
+        next if -l $dir || !-d _;
+        $dirs->{$dir} = $goals->{$key} // $goals->{default};
+    }
 
-    warn "storage '$storeid': $err - the storage stays mounted, but this node cannot mount"
-        . " it again, for example after a reboot, until the setting is corrected\n";
+    return $dirs;
+}
+
+my sub attributes_signature {
+    my ($class, $scfg) = @_;
+
+    my $dirs = attribute_directories($class, $scfg);
+    my $trashtime =
+        defined($scfg->{lfstrashtime}) ? assert_valid_trashtime($scfg->{lfstrashtime}) : '';
+
+    return Digest::SHA::sha1_hex(
+        join("\0", (map { "$_=" . ($dirs->{$_} // '') } sort keys %$dirs), "trashtime=$trashtime"));
+}
+
+=head3 apply_attributes
+
+    PVE::Storage::Custom::LeilFSPlugin->apply_attributes($storeid, $scfg);
+
+Sets the goals of C<lfsgoal> and the trash time of C<lfstrashtime> on the
+mount point, on the directories of the content types and on the directories
+of the guests below C<images>. In LeilFS, a new file or directory takes both
+from the directory it is created in, so this decides them for what the
+storage gets from now on. Files that exist are not touched: changing them
+makes LeilFS rewrite their data, which is for the administrator to start, with
+C<leil setgoal -r>.
+
+=cut
+
+sub apply_attributes {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $dirs = attribute_directories($class, $scfg);
+    my $trashtime =
+        defined($scfg->{lfstrashtime}) ? assert_valid_trashtime($scfg->{lfstrashtime}) : undef;
+
+    my $images = eval { $class->get_subdir($scfg, 'images') };
+    if (defined($images) && exists($dirs->{$images}) && opendir(my $dh, $images)) {
+        for my $entry (readdir($dh)) {
+            next if $entry !~ m/^[1-9][0-9]{2,8}\z/;
+            next if -l "$images/$entry" || !-d _;
+            $dirs->{"$images/$entry"} = $dirs->{$images};
+        }
+        closedir($dh);
+    }
+
+    # every directory is an absolute path, so none can be taken for an option
+    my $run = sub {
+        my ($purpose, $command, $value, @paths) = @_;
+        while (my @some = splice(@paths, 0, 100)) {
+            run_leil($purpose, TOOL_TIMEOUT, $command, $value, @some);
+        }
+    };
+
+    my $by_goal = {};
+    for my $dir (sort keys %$dirs) {
+        push $by_goal->{ $dirs->{$dir} }->@*, $dir if defined($dirs->{$dir});
+    }
+    for my $goal (sort keys %$by_goal) {
+        $run->('to set the goal of the storage (lfsgoal)', 'setgoal', $goal, $by_goal->{$goal}->@*);
+    }
+
+    $run->(
+        'to set the trash time of the storage (lfstrashtime)',
+        'settrashtime', $trashtime, sort keys %$dirs,
+    ) if defined($trashtime);
 
     return;
 }
 
+# Sets goals and trash time if this node has not done so for these settings.
+# Never fails: a storage without its goal still works, and says so.
+my sub update_attributes {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $signature = eval { attributes_signature($class, $scfg) } // return;
+    my $state = read_state($storeid) // return;
+    return if $state->{attributes} eq $signature;
+    return if !may_try('attributes', $storeid);
+
+    eval { $class->apply_attributes($storeid, $scfg) };
+    if (my $err = $@) {
+        note_try('attributes', $storeid); # a failure: not again right away
+        chomp $err;
+        warn_once($storeid, "goal or trash time not set, new files get the ones of LeilFS - $err");
+        return;
+    }
+
+    $state->{attributes} = $signature;
+    write_state($storeid, $state);
+
+    return;
+}
+
+# A storage can be mounted while its settings are not, or no longer, accepted:
+# mounted by an earlier version of this plugin, or changed in storage.cfg by
+# hand. Leave the mount to the guests that use it, and say what will happen.
+# Returns the checksum of mount_arguments() for settings that are accepted.
+my sub check_settings_of_mount {
+    my ($storeid, $scfg) = @_;
+
+    my $signature = eval {
+        assert_valid_config($scfg);
+        (mount_arguments($scfg, $storeid))[1];
+    };
+    return $signature if defined($signature);
+
+    chomp(my $err = $@);
+    warn_once($storeid, "$err - the storage stays mounted, but this node cannot mount it again,"
+            . " for example after a reboot, until the setting is corrected");
+
+    return undef;
+}
+
 # pvestatd calls this every few seconds for every enabled storage, so the
-# usual case, a storage that is mounted, only looks at the mount table and
-# at the settings.
+# usual case, a storage that is mounted, only looks at the mount table, at the
+# settings and at the record of the mount.
 sub activate_storage {
     my ($class, $storeid, $scfg, $cache) = @_;
 
     my $path = assert_valid_path($scfg->{path});
+    my $node = PVE::INotify::nodename();
 
     $cache->{mountdata} //= PVE::ProcFSTools::parse_proc_mounts();
 
-    if (leilfs_is_mounted($path, $cache->{mountdata})) {
-        warn_about_settings($storeid, $scfg);
-    } else {
-        leilfs_mount($class, $storeid, $scfg);
-        $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
+    # accepted for a storage of an earlier version, and worth saying once
+    warn_once($storeid, "the password of the master is among its mount options, where every user"
+            . " of a node can read it. Move it in one step: 'pvesm set $storeid --password"
+            . " --lfsoptions <the other options>', or '--delete lfsoptions' if there are no"
+            . " others")
+        if defined($scfg->{lfsoptions})
+        && !eval { assert_no_password_option($scfg->{lfsoptions}); 1 }
+        && $@ =~ m/^lfsoptions: the mount option/;
+
+    my $mounted = leilfs_is_mounted($path, $cache->{mountdata});
+    my $signature;
+
+    if ($mounted) {
+        $signature = check_settings_of_mount($storeid, $scfg);
+
+        # Mounted with other settings than the storage has now. The mount
+        # stays: taking it away is for the administrator to decide, with
+        # 'pve-leilfs remount'.
+        my $state = read_state($storeid);
+        warn_once($storeid, "its settings changed since it was mounted on node '$node'. The"
+                . " mount keeps the earlier ones until the storage is mounted again: run"
+                . " 'pve-leilfs remount $storeid' on this node when no guest on it uses the"
+                . " storage, or reboot the node")
+            if defined($signature)
+            && $state
+            && $state->{path} eq $path
+            && $state->{mount} ne ''
+            && $state->{mount} ne $signature;
     }
 
-    note_mount($storeid, $path);
+    my $just_mounted = 0;
+    if (!$mounted) {
+        $just_mounted = leilfs_mount($class, $storeid, $scfg);
+        $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
+        $signature = eval { (mount_arguments($scfg, $storeid))[1] };
+    }
 
-    return $class->SUPER::activate_storage($storeid, $scfg, $cache);
+    note_mount($storeid, $path, $signature, $just_mounted);
+
+    eval { $class->SUPER::activate_storage($storeid, $scfg, $cache) };
+    if (my $err = $@) {
+        # The directory does not answer. If the process of the mount is gone,
+        # nothing brings it back but a new mount.
+        my $recovered =
+               !$just_mounted
+            && mount_is_dead($path)
+            && may_try('recover', $path)
+            && note_try('recover', $path) # a mount that keeps dying is not replaced every time
+            && remove_dead_mount($storeid, $path);
+        die $err if !$recovered;
+
+        warn "storage '$storeid': the process of the mount on '$path' was gone (\"Transport"
+            . " endpoint is not connected\"), mounting the storage again. Guests on node"
+            . " '$node' that had disks on it have to be stopped and started.\n";
+
+        $just_mounted = leilfs_mount($class, $storeid, $scfg);
+        $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
+        note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, $just_mounted);
+
+        $class->SUPER::activate_storage($storeid, $scfg, $cache);
+    }
+
+    update_attributes($class, $storeid, $scfg)
+        if defined($scfg->{lfsgoal}) || defined($scfg->{lfstrashtime});
+
+    return;
+}
+
+=head3 remount
+
+    PVE::Storage::Custom::LeilFSPlugin->remount($storeid, $scfg);
+
+Unmounts the storage on this node and mounts it with the settings it has now.
+For the command C<pve-leilfs remount>, after a change of master, port,
+password or mount options, or after an upgrade of the LeilFS client.
+
+Everything that can be checked is checked before the mount is touched: the
+settings, the mount program, the password file, that the master answers, and
+that no other storage uses the mount point. The unmount is a plain C<umount>,
+which the kernel refuses while a file on the mount is open, so a storage that
+guests use is left as it is. The lock of the mount point is held from the
+unmount to the mount, so that no other process of this plugin mounts in
+between.
+
+What the lock cannot keep away are other programs: between the unmount and
+the mount, the mount point is an empty directory on the disk of the node, and
+a task that writes there in that moment writes to that disk. That is why this
+is a command for the administrator and nothing the plugin does by itself.
+
+=cut
+
+sub remount {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $path = assert_valid_path($scfg->{path});
+    my $node = PVE::INotify::nodename();
+
+    die "storage '$storeid' is disabled\n" if $scfg->{disable};
+    die "storage '$storeid' is not for node '$node'\n"
+        if $scfg->{nodes} && !$scfg->{nodes}->{$node};
+
+    eval {
+        assert_valid_config($scfg);
+        mount_command($scfg, $storeid);
+    };
+    die "not touching the mount of storage '$storeid': $@" if $@;
+
+    if (defined(my $master = $scfg->{lfsmaster})) {
+        my $port = $scfg->{lfsport} // DEFAULT_PORT;
+        die "not touching the mount of storage '$storeid': the master $master does not answer"
+            . " on port $port from node '$node'\n"
+            if !PVE::Network::tcp_ping($master, $port, 2);
+    }
+
+    if (my $other = configured_paths($storeid)->{$path}) {
+        die "not touching the mount of storage '$storeid': storage '$other' uses the mount"
+            . " point '$path' too\n";
+    }
+
+    my $was_mounted = 0;
+    PVE::Tools::lock_file(
+        mount_lock_file($path),
+        LOCK_TIMEOUT,
+        sub {
+            if (leilfs_is_mounted($path)) {
+                $was_mounted = 1;
+                eval {
+                    PVE::Tools::run_command(
+                        [$UMOUNT, $path],
+                        timeout => UMOUNT_TIMEOUT,
+                        errmsg => 'umount failed',
+                        outfunc => sub { },
+                    );
+                };
+                if (my $err = $@) {
+                    chomp $err;
+                    die "storage '$storeid' is in use on node '$node' and stays mounted as it"
+                        . " is ($err). Move or stop the guests that use it and try again.\n";
+                }
+            }
+
+            eval { $MOUNT_WHILE_LOCKED->($class, $storeid, $scfg) };
+            if (my $err = $@) {
+                chomp $err;
+                die "$err\nStorage '$storeid' is NOT mounted on node '$node' now. Correct its"
+                    . " settings: the node then mounts it by itself.\n"
+                    if $was_mounted;
+                die "$err\n";
+            }
+
+            # Still under the lock: another process that looks at the storage
+            # now must not find the new mount with the record of the old one.
+            note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, 1);
+        },
+    );
+    die $@ if $@;
+
+    # content directories, goals and trash time
+    $class->activate_storage($storeid, $scfg, {});
+
+    return $was_mounted;
 }
 
 sub deactivate_storage {
@@ -992,6 +1897,139 @@ sub deactivate_storage {
     delete $cache->{mountdata} if $cache;
 
     return;
+}
+
+=head3 diagnose
+
+    my $report = PVE::Storage::Custom::LeilFSPlugin->diagnose($storeid, $scfg);
+
+Looks at a storage on this node and returns what it found as a list of
+C<[$level, $text]>, where C<$level> is C<ok>, C<info>, C<warn> or C<fail>.
+It changes nothing: it does not mount, unmount or write. Used by the command
+C<pve-leilfs status>.
+
+=cut
+
+sub diagnose {
+    my ($class, $storeid, $scfg) = @_;
+
+    my @report;
+    my $add = sub { push @report, [@_]; };
+    my $try = sub {
+        my ($code) = @_;
+        my @result = eval { $code->() };
+        return @result if !$@;
+        chomp(my $err = $@);
+        $add->('fail', $err);
+        return;
+    };
+
+    my $node = PVE::INotify::nodename();
+    my $path = $scfg->{path} // '';
+
+    my $unused;
+    $unused = "the storage is disabled" if $scfg->{disable};
+    $unused //= "the storage is not for node '$node'" if $scfg->{nodes} && !$scfg->{nodes}->{$node};
+    $add->('info', "$unused, so it does not get mounted here") if $unused;
+
+    $add->('ok', 'the settings are valid') if $try->(sub { assert_valid_config($scfg); 1 });
+
+    if (my ($program) = $try->(\&find_leil_mount)) {
+        $add->('ok', "mount program: $program");
+    }
+    if (my $purpose = needs_leil_tool($scfg)) {
+        if (my ($tool) = $try->(sub { find_leil_tool($purpose) })) {
+            $add->('ok', "tool: $tool");
+        }
+    }
+
+    if (my ($has_password) = $try->(sub { (read_credentials($storeid))[0] ? 1 : 0 })) {
+        $add->('info', $has_password ? 'a password is set' : 'no password is set');
+    }
+
+    my $master = $scfg->{lfsmaster};
+    my $port = $scfg->{lfsport} // DEFAULT_PORT;
+    if (!defined($master)) {
+        $add->('info', 'no master is set, leil-mount uses its default');
+    } elsif (eval { assert_valid_master($master); assert_valid_port($port); 1 }) {
+        if (PVE::Network::tcp_ping($master, $port, 2)) {
+            $add->('ok', "the master $master answers on port $port");
+        } else {
+            $add->('fail', "the master $master does not answer on port $port");
+        }
+    }
+
+    my ($mounted) = $try->(sub { leilfs_is_mounted($path) });
+    return \@report if !defined($mounted);
+
+    if (!$mounted) {
+        $add->($unused ? 'info' : 'fail', "not mounted on $path");
+        return \@report;
+    }
+    $add->('ok', "mounted on $path");
+
+    my $errno = $PROBE_MOUNT->($path);
+    if (!defined($errno)) {
+        $add->('fail', 'the mount does not answer within ' . PROBE_TIMEOUT . ' seconds');
+    } elsif ($errno == Errno::ENOTCONN) {
+        $add->('fail', 'the process of the mount is gone ("Transport endpoint is not connected")');
+    } elsif ($errno) {
+        local $! = $errno;
+        $add->('fail', "the mount answers with an error: $!");
+    } else {
+        $add->('ok', 'the mount answers');
+    }
+
+    if (uses_systemd()) {
+        my $unit = scope_unit_name($path);
+        my $unit_state = unit_state($unit) // 'unknown';
+        if ($unit_state eq 'active') {
+            $add->('ok', "its process runs in the systemd unit $unit");
+        } else {
+            $add->('warn', "the systemd unit $unit is $unit_state: the process of the mount is"
+                    . " not in a unit of its own (mounted by hand, or by version 0.1?)");
+        }
+    }
+
+    my $state = read_state($storeid);
+    my $signature = eval { (mount_arguments($scfg, $storeid))[1] };
+    if (!$state || $state->{path} ne $path || $state->{mount} eq '') {
+        $add->('info', 'there is no record of the settings it was mounted with');
+    } elsif (defined($signature) && $state->{mount} eq $signature) {
+        $add->('ok', 'it is mounted with the current settings');
+    } elsif (defined($signature)) {
+        $add->('warn', "it is mounted with earlier settings. The current ones take effect when"
+                . " it is mounted again: 'pve-leilfs remount $storeid', when no guest on this"
+                . " node uses it");
+    }
+
+    if (defined($scfg->{lfsgoal}) || defined($scfg->{lfstrashtime})) {
+        my $attributes = eval { attributes_signature($class, $scfg) };
+        if ($state && defined($attributes) && $state->{attributes} eq $attributes) {
+            $add->('ok', 'goal and trash time are set');
+        } else {
+            $add->('warn', 'goal or trash time are not set by this node yet');
+        }
+    }
+
+    if ($scfg->{lfsquota} && !$errno && defined($errno)) {
+        my $quota_ok = eval {
+            my $quota = directory_quota($path);
+            $add->(
+                $quota ? 'ok' : 'warn',
+                $quota
+                ? "quota: $quota->{used} of $quota->{hard} bytes used"
+                : 'the folder has no quota, the size is the one of the whole file system',
+            );
+            1;
+        };
+        if (!$quota_ok) {
+            chomp(my $err = $@);
+            $add->('fail', $err);
+        }
+    }
+
+    return \@report;
 }
 
 # Notes and the protection of backups are files next to the backup, as for
@@ -1018,6 +2056,377 @@ sub get_volume_attribute {
 
 sub update_volume_attribute {
     return PVE::Storage::DirPlugin::update_volume_attribute(@_);
+}
+
+sub get_import_metadata {
+    return PVE::Storage::DirPlugin::get_import_metadata(@_);
+}
+
+# Snapshots and clones of raw images
+#
+# Proxmox VE makes snapshots of qcow2 images inside the image. A raw image has
+# no room for that, so on a storage of files it cannot have snapshots. LeilFS
+# can copy a file without copying its data ('leil makesnapshot'): the copy
+# shares the data with the original, and each of them only gets data of its
+# own where it is written to later. With the setting 'lfssnapshots', a
+# snapshot of a raw image is such a copy next to the image:
+#
+#   images/100/vm-100-disk-0.raw              the image
+#   images/100/vm-100-disk-0.raw.snap-<name>  its snapshot <name>
+#
+# LeilFS shares the data in pieces of 64 MiB: the first write to a piece after
+# a snapshot copies all of it, however small the write is.
+#
+# and a linked clone of a raw base image is such a copy, too, where Proxmox VE
+# would make a qcow2 image on top of the base image.
+#
+# Proxmox VE lists as images the files that end in the name of a format, so it
+# does not take the snapshots for images. For a guest that runs, it stops the
+# guest (VM) or freezes its file systems (container, see
+# volume_snapshot_needs_fsfreeze()) while the snapshots of its volumes are
+# made.
+#
+# LeilFS counts a copy with its full size in the quota of the folder, see
+# assert_quota_for_copy().
+#
+# Taking snapshots and cloning needs the setting. Removing a snapshot, rolling
+# back to it and reading it work whenever the file is there, so that switching
+# the setting off leaves no snapshot behind that cannot be removed.
+
+my $SNAPSHOT_PURPOSE = 'for snapshots of raw images (lfssnapshots)';
+
+# Whether $volname is a raw image of a guest.
+my sub is_raw_image {
+    my ($class, $volname) = @_;
+
+    my ($vtype, undef, undef, undef, undef, undef, $format) = $class->parse_volname($volname);
+
+    return $GUEST_VTYPE{$vtype} && defined($format) && $format eq 'raw';
+}
+
+my sub snapshot_file {
+    my ($class, $scfg, $volname, $snap) = @_;
+
+    assert_valid_snapshot_name($snap);
+
+    return $class->SUPER::filesystem_path($scfg, $volname) . ".snap-$snap";
+}
+
+# Returns the names of the snapshots of the raw image in the file $path.
+my sub snapshots_of {
+    my ($path) = @_;
+
+    my $name = File::Basename::basename($path);
+    opendir(my $dh, File::Basename::dirname($path)) or return ();
+    my @snapshots = sort map { m/^\Q$name\E\.snap-($SNAPSHOT_NAME_RE)\z/ ? $1 : () } readdir($dh);
+    closedir($dh);
+
+    return @snapshots;
+}
+
+# Removes the copies of or for the raw image in the file $path that were not
+# put in place because the node or the task was stopped, see copy_file().
+my sub remove_unfinished_copies {
+    my ($path) = @_;
+
+    my ($name, $dir) = (File::Basename::basename($path), File::Basename::dirname($path));
+    opendir(my $dh, $dir) or return;
+    my $copy_re = qr/\Q$name\E(?:\.snap-$SNAPSHOT_NAME_RE)?\.copy-[0-9]+-[0-9]+/;
+    my @copies = map { m/^($copy_re)\z/ ? $1 : () } readdir($dh);
+    closedir($dh);
+
+    unlink("$dir/$_") for @copies;
+
+    return;
+}
+
+# Makes the file $target a copy of the file $source that shares its data. It
+# is an error if $target exists, unless $replace is set.
+#
+# 'leil makesnapshot' makes its file on the master, past the mount of this
+# node, and the mount remembers for a moment what was in the directory before
+# (mount option sfsdirentrycacheto, one second by default). In that moment, a
+# new file would be missing in listings, and a replaced one would still open as
+# the old file: a guest started then would run on the contents from before the
+# rollback, and lose all it writes. So the copy gets a name of its own first,
+# and is then put in place through the mount, which knows of it from then on.
+my sub copy_file {
+    my ($source, $target, $replace) = @_;
+
+    my $copy = "$target.copy-$$-" . int(Time::HiRes::time() * 1000);
+    eval {
+        run_leil($SNAPSHOT_PURPOSE, TOOL_TIMEOUT, 'makesnapshot', $source, $copy);
+        if ($replace) {
+            rename($copy, $target) or die "unable to replace '$target' - $!\n";
+        } else {
+            link($copy, $target) or die "unable to create '$target' - $!\n";
+        }
+    };
+    my $err = $@;
+    unlink($copy); # after rename() there is none
+    die $err if $err;
+
+    return;
+}
+
+# Dies if a copy of the image $source would bring the folder of the storage over
+# its hard quota.
+#
+# LeilFS counts the copy with its full size, but 'leil makesnapshot' only checks
+# that the folder is not over its quota before the copy. After the copy, a write
+# to the original or to the copy needs space of its own, also in a place that
+# has data already, and LeilFS refuses that in a folder that is over its quota.
+# A guest that could write until then would get write errors.
+#
+# A rollback is not checked: it replaces the image, so what the folder uses does
+# not grow, other than for the moment between the copy and the rename.
+my sub assert_quota_for_copy {
+    my ($scfg, $storeid, $source) = @_;
+
+    my ($quota, $size) = eval {
+        my $quota = read_quota($scfg->{path}, $SNAPSHOT_PURPOSE) // return;
+
+        # What LeilFS counts for the image: the parts that hold data, which can
+        # be much less than the length of the file.
+        my ($size) = map { m/^\s*size:\s+(\d+)\s*\z/ ? $1 + 0 : () }
+            run_leil($SNAPSHOT_PURPOSE, QUOTA_TIMEOUT, 'dirinfo', $source);
+        die "the output of 'leil dirinfo' was not understood\n" if !defined($size);
+
+        return ($quota, $size);
+    };
+    if (my $err = $@) {
+        chomp $err;
+        warn "storage '$storeid': making a copy of '$source' without checking the quota of the"
+            . " folder - $err\n";
+        return;
+    }
+    return if !$quota || $quota->{used} + $size <= $quota->{hard};
+
+    my $mib = sub { return sprintf('%.0f MiB', $_[0] / (1024 * 1024)) };
+    die "storage '$storeid': the quota of the folder has no room for a copy of"
+        . " '" . File::Basename::basename($source) . "'. "
+        . $mib->($quota->{used}) . ' of ' . $mib->($quota->{hard}) . ' are used, and LeilFS counts'
+        . ' the copy with ' . $mib->($size) . '. Above the quota, guests on this storage would get'
+        . " write errors. Remove snapshots or disks, or raise the quota.\n";
+}
+
+sub filesystem_path {
+    my ($class, $scfg, $volname, $snapname) = @_;
+
+    return $class->SUPER::filesystem_path($scfg, $volname, $snapname)
+        if !defined($snapname) || !is_raw_image($class, $volname);
+
+    my ($path, $vmid, $vtype) = $class->SUPER::filesystem_path($scfg, $volname);
+    $path = snapshot_file($class, $scfg, $volname, $snapname);
+
+    return wantarray ? ($path, $vmid, $vtype) : $path;
+}
+
+sub volume_has_feature {
+    my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running, $opts) = @_;
+
+    my @args = ($scfg, $feature, $storeid, $volname, $snapname, $running, $opts);
+
+    return $class->SUPER::volume_has_feature(@args)
+        if !$scfg->{lfssnapshots} || !is_raw_image($class, $volname);
+
+    my $is_base = ($class->parse_volname($volname))[5];
+
+    # a snapshot can be taken, and a full clone can be made from one
+    return 1 if $feature eq 'snapshot' && !$is_base;
+    return 1 if $feature eq 'copy' && $snapname;
+
+    # the linked clone of a raw base image is a raw image
+    if ($feature eq 'clone') {
+        return undef if $snapname || !$is_base;
+        my $formats = $opts->{valid_target_formats};
+        return !defined($formats) || (grep { $_ eq 'raw' } @$formats) ? 1 : 0;
+    }
+
+    return $class->SUPER::volume_has_feature(@args);
+}
+
+# Containers have their file systems frozen while their snapshot is taken.
+sub volume_snapshot_needs_fsfreeze {
+    return 1;
+}
+
+sub volume_snapshot {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+
+    return $class->SUPER::volume_snapshot($scfg, $storeid, $volname, $snap)
+        if !is_raw_image($class, $volname);
+
+    die "storage '$storeid' has snapshots of raw images switched off (setting 'lfssnapshots')\n"
+        if !$scfg->{lfssnapshots};
+
+    my $path = $class->SUPER::filesystem_path($scfg, $volname);
+    my $file = snapshot_file($class, $scfg, $volname, $snap);
+
+    die "snapshot '$snap' of '$storeid:$volname' exists already\n" if -e $file || -l $file;
+
+    remove_unfinished_copies($path);
+    assert_quota_for_copy($scfg, $storeid, $path);
+    copy_file($path, $file);
+
+    return undef;
+}
+
+sub volume_rollback_is_possible {
+    my ($class, $scfg, $storeid, $volname, $snap, $blockers) = @_;
+
+    return $class->SUPER::volume_rollback_is_possible($scfg, $storeid, $volname, $snap, $blockers)
+        if !is_raw_image($class, $volname);
+
+    die "can't rollback, snapshot '$snap' does not exist on '$storeid:$volname'\n"
+        if !-f snapshot_file($class, $scfg, $volname, $snap);
+
+    return 1;
+}
+
+# The image becomes a copy of the snapshot again. Other snapshots stay.
+sub volume_snapshot_rollback {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+
+    return $class->SUPER::volume_snapshot_rollback($scfg, $storeid, $volname, $snap)
+        if !is_raw_image($class, $volname);
+
+    my $path = $class->SUPER::filesystem_path($scfg, $volname);
+    my $file = snapshot_file($class, $scfg, $volname, $snap);
+
+    die "snapshot '$snap' of '$storeid:$volname' does not exist\n" if !-f $file;
+
+    remove_unfinished_copies($path);
+    copy_file($file, $path, 1);
+
+    return undef;
+}
+
+sub volume_snapshot_delete {
+    my ($class, $scfg, $storeid, $volname, $snap, $running) = @_;
+
+    return $class->SUPER::volume_snapshot_delete($scfg, $storeid, $volname, $snap, $running)
+        if !is_raw_image($class, $volname);
+
+    my $file = snapshot_file($class, $scfg, $volname, $snap);
+    unlink($file)
+        or $!{ENOENT}
+        or die "unable to remove snapshot '$snap' of '$storeid:$volname' - $!\n";
+
+    return undef;
+}
+
+# As the base plugin, but sure that the name is free. A listing of the
+# directory can be a moment old (mount option sfsdirentrycacheto), and miss an
+# image that another node has just made. Asking for one name is always answered
+# by the master.
+sub find_free_diskname {
+    my ($class, $storeid, $scfg, $vmid, $fmt, $add_fmt_suffix) = @_;
+
+    my @taken = map { $_->{volid} } $class->list_images($storeid, $scfg, $vmid)->@*;
+    my $imagedir = $class->get_subdir($scfg, 'images') . "/$vmid";
+
+    # ends at the latest when the base plugin runs out of names and dies
+    while (1) {
+        my $name = PVE::Storage::Plugin::get_next_vm_diskname(
+            \@taken, $storeid, $vmid, $fmt, $scfg, $add_fmt_suffix,
+        );
+        return $name if !lstat("$imagedir/$name");
+        push @taken, "$storeid:$vmid/$name";
+    }
+}
+
+sub clone_image {
+    my ($class, $scfg, $storeid, $volname, $vmid, $snap) = @_;
+
+    my ($vtype, undef, undef, undef, undef, $is_base, $format) = $class->parse_volname($volname);
+
+    return $class->SUPER::clone_image($scfg, $storeid, $volname, $vmid, $snap)
+        if !$scfg->{lfssnapshots} || !$GUEST_VTYPE{$vtype} || ($format // '') ne 'raw';
+
+    die "this storage type does not support clone_image on snapshot\n" if $snap;
+    die "clone_image only works on base images\n" if !$is_base;
+    die "clone_image: '$vmid' is not the ID of a guest\n" if $vmid !~ m/^[1-9][0-9]{2,8}\z/;
+
+    my $source = $class->SUPER::filesystem_path($scfg, $volname);
+    assert_quota_for_copy($scfg, $storeid, $source);
+
+    my $imagedir = $class->get_subdir($scfg, 'images') . "/$vmid";
+    File::Path::make_path($imagedir);
+
+    my $name = $class->find_free_diskname($storeid, $scfg, $vmid, 'raw', 1);
+
+    # The clone does not depend on the base image, so its name does not point
+    # to it, and the base image can be removed while the clone exists.
+    my $newvol = "$vmid/$name";
+
+    my $target = $class->SUPER::filesystem_path($scfg, $newvol);
+
+    copy_file($source, $target);
+
+    # a base image is read-only, its clone must not be
+    if (!chmod(0640, $target)) {
+        my $err = $!;
+        unlink($target);
+        die "unable to make the clone '$target' writable - $err\n";
+    }
+
+    return $newvol;
+}
+
+# Removes the snapshots of a raw image with the image.
+sub free_image {
+    my ($class, $storeid, $scfg, $volname, $is_base, $format) = @_;
+
+    my $path;
+    my @snapshots;
+    if (is_raw_image($class, $volname)) {
+        $path = $class->SUPER::filesystem_path($scfg, $volname);
+        @snapshots = snapshots_of($path);
+    }
+
+    remove_unfinished_copies($path) if defined($path);
+
+    my $result = $class->SUPER::free_image($storeid, $scfg, $volname, $is_base, $format);
+
+    if (@snapshots && !-e $path) {
+        for my $snap (@snapshots) {
+            unlink("$path.snap-$snap")
+                or $!{ENOENT}
+                or warn "unable to remove snapshot '$snap' of '$storeid:$volname' - $!\n";
+        }
+        rmdir(File::Basename::dirname($path)); # as the base plugin does, if it is empty now
+    }
+
+    return $result;
+}
+
+my sub assert_no_snapshots {
+    my ($class, $storeid, $scfg, $volname, $action) = @_;
+
+    return if !is_raw_image($class, $volname);
+
+    my @snapshots = snapshots_of($class->SUPER::filesystem_path($scfg, $volname));
+    die "unable to $action '$storeid:$volname': it has snapshots (" . join(', ', @snapshots) . ")\n"
+        if @snapshots;
+
+    return;
+}
+
+sub create_base {
+    my ($class, $storeid, $scfg, $volname) = @_;
+
+    assert_no_snapshots($class, $storeid, $scfg, $volname, 'make a base image of');
+
+    return $class->SUPER::create_base($storeid, $scfg, $volname);
+}
+
+sub rename_volume {
+    my ($class, $scfg, $storeid, $source_volname, @target) = @_;
+
+    assert_no_snapshots($class, $storeid, $scfg, $source_volname, 'rename');
+
+    return $class->SUPER::rename_volume($scfg, $storeid, $source_volname, @target);
 }
 
 1;

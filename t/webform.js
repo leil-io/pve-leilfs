@@ -67,15 +67,23 @@ assert.strictEqual(panel.extend, 'PVE.panel.StorageBase');
 function fields(isCreate) {
     let me = { isCreate, callParent: () => {} };
     panel.initComponent.call(me);
-    let all = [...me.column1, ...me.column2];
+    let all = [...me.column1, ...me.column2, ...me.advancedColumn1, ...me.advancedColumn2];
     return { me, byName: Object.fromEntries(all.map((field) => [field.name, field])) };
 }
 
 let add = fields(true);
 assert.deepStrictEqual(
     Object.keys(add.byName),
-    ['lfsmaster', 'lfsport', 'lfssubfolder', 'content', 'path', 'shared', 'lfsoptions'],
+    [
+        'lfsmaster', 'lfsport', 'lfssubfolder', 'content', 'path', 'shared', 'lfsoptions', 'password',
+        'lfsgoal', 'lfstrashtime', 'lfsquota', 'lfssnapshots',
+    ],
     'fields of the form, without the ones of the base form (ID, nodes, enable)',
+);
+assert.deepStrictEqual(
+    [...add.me.advancedColumn1, ...add.me.advancedColumn2].map((field) => field.name),
+    ['lfsgoal', 'lfstrashtime', 'lfsquota', 'lfssnapshots'],
+    'goal, trash time, quota and snapshots are advanced settings',
 );
 assert.strictEqual(add.me.columnB, undefined, 'no hint when adding');
 assert.strictEqual(add.byName.shared.checked, true, 'shared by default');
@@ -83,23 +91,75 @@ assert.strictEqual(add.byName.shared.uncheckedValue, 0);
 assert.strictEqual(add.byName.lfsport.emptyText, '9421', 'the default port is shown');
 assert.deepStrictEqual(
     [...add.byName.content.cts],
-    ['images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets'],
+    ['images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import'],
     'content types',
 );
-for (const name of ['lfsmaster', 'lfsport', 'lfssubfolder', 'path', 'lfsoptions']) {
+for (const name of [
+    'lfsmaster', 'lfsport', 'lfssubfolder', 'path', 'lfsoptions', 'password', 'lfsgoal', 'lfstrashtime',
+    'lfsquota', 'lfssnapshots',
+]) {
     assert.notStrictEqual(add.byName[name].allowBlank, false, `${name} is optional`);
     assert.ok(!add.byName[name].deleteEmpty, `${name}: nothing to delete when adding`);
 }
 
 let edit = fields(false);
+assert.deepStrictEqual(
+    Object.keys(edit.byName).filter((name) => !(name in add.byName)),
+    ['removepassword'],
+    'when editing, there is a box to remove the password',
+);
 for (const name of ['path', 'lfssubfolder']) {
     assert.strictEqual(add.byName[name].xtype, 'proxmoxtextfield', `${name} can be set when adding`);
     assert.strictEqual(edit.byName[name].xtype, 'displayfield', `${name} is only shown when editing`);
 }
-for (const name of ['lfsmaster', 'lfsport', 'lfsoptions']) {
+for (const name of ['lfsmaster', 'lfsport', 'lfsoptions', 'lfsgoal', 'lfstrashtime', 'lfsquota', 'lfssnapshots']) {
     assert.notStrictEqual(edit.byName[name].xtype, 'displayfield', `${name} can be edited`);
     assert.strictEqual(edit.byName[name].deleteEmpty, true, `${name} is deleted when emptied`);
 }
+
+// The password: typed as one, never shown, and only sent when one was typed
+for (const form of [add, edit]) {
+    assert.strictEqual(form.byName.password.inputType, 'password', 'the password is not shown');
+    assert.strictEqual(form.byName.password.value, undefined, 'the form never holds a stored password');
+    assert.ok(!form.byName.password.deleteEmpty, 'an empty password field deletes nothing');
+}
+assert.strictEqual(edit.byName.password.emptyText, 'Unchanged', 'when editing, an empty field leaves the password');
+{
+    let sent = [];
+    let me = { callParent: (args) => { sent.push({ ...args[0] }); return args[0]; } };
+    panel.onGetValues.call(me, { lfsmaster: 'm', password: '' });
+    panel.onGetValues.call(me, { lfsmaster: 'm' });
+    panel.onGetValues.call(me, { lfsmaster: 'm', password: 'Secret.1' });
+    assert.deepStrictEqual(
+        sent,
+        [{ lfsmaster: 'm' }, { lfsmaster: 'm' }, { lfsmaster: 'm', password: 'Secret.1' }],
+        'an empty password is not sent',
+    );
+    sent.length = 0;
+    panel.onGetValues.call(me, { lfsmaster: 'm', removepassword: 1 });
+    panel.onGetValues.call(me, { removepassword: 1, password: 'typed', delete: 'lfsport' });
+    panel.onGetValues.call(me, { removepassword: 1, delete: ['lfsport', 'lfsgoal'] });
+    // through JSON: the lists come from the context that the form runs in
+    assert.deepStrictEqual(
+        JSON.parse(JSON.stringify(sent)),
+        [
+            { lfsmaster: 'm', delete: 'password' },
+            { delete: ['lfsport', 'password'] },
+            { delete: ['lfsport', 'lfsgoal', 'password'] },
+        ],
+        'the box removes the password, next to whatever else is removed',
+    );
+}
+for (const name of ['lfsquota', 'lfssnapshots']) {
+    assert.strictEqual(add.byName[name].xtype, 'proxmoxcheckbox');
+    assert.strictEqual(add.byName[name].checked, false, `${name} is off by default`);
+    assert.strictEqual(add.byName[name].uncheckedValue, undefined, `${name}: nothing is sent while it is off`);
+}
+assert.deepStrictEqual(
+    [add.byName.lfstrashtime.minValue, add.byName.lfstrashtime.maxValue],
+    [0, 4294967295],
+    'range of the trash time',
+);
 assert.strictEqual(edit.me.columnB.length, 1, 'hint when editing');
 
 // The fields accept what the plugin accepts: same values as in t/plugin.t
@@ -129,6 +189,9 @@ const values = {
             // forms that version 0.1 accepted
             'a=1, b=2', 'a=1 ,b=2', ' a=1 , b=2 ', 'cacheexpirationtime=12000 x=1',
             '-o cacheexpirationtime=12000 -o x=1', '-o a,b', 'a\tb', 'a=b c', 'a -o b',
+            // names that only contain "password", or end in it without carrying one
+            'passwordfile=/x', 'nopasswords', 'sfsdonotrememberpassword', 'ro,SfsDoNotRememberPassword',
+            'nopassword',
             // names that only contain a refused one
             'nodebug', 'debugger=1', 'sfsmasterx', 'my.fsname=x', 'sfs.master=x', 'port=1',
             'fsmaster2', 'sfsioretries=30', 'sfscachemode=AUTO',
@@ -142,11 +205,26 @@ const values = {
         refused: [
             'askpassword', 'AskPassword', 'sfsdelayedinit', 'SfsDelayedInit', 'ro,SFSDELAYEDINIT',
             'sfscfgfile=/etc/x', 'SfsCfgFile=/tmp/x', 'xfsmaster=other', 'AbcFsPort=1',
+            'sfsaskpassword', 'XfsAskPassword',
             'leilfssubfolder=/x', 'fsmeta', 'ro,qfscfgfile=/etc/x', 'zfsdebug', 'xfsdelayedinit',
             'debug', 'nonempty', 'sfsdebug', 'sfsmeta', 'sfsmaster=other', 'sfsport=1',
             'sfssubfolder=/x', 'fsname=x', 'subtype=y', 'NonEmpty', 'DEBUG', 'SfsMaster=other',
             'SFSSUBFOLDER=/x', 'FsName=x', 'ro,nonempty', 'ro, Debug', '-o ro -o NONEMPTY',
             'sfsmeta ro', 'a=1 subtype=b',
+        ],
+    },
+    password: {
+        good: ['a', 'Secret.1', 'p@ss:w0rd/+-_%', 'a=b!c?d*e^f~g$h&i(j)k[l]m{n}o<p>q|r;s', 'x'.repeat(256)],
+        bad: [
+            'two words', 'tab\there', 'line\nbreak', 'comma,separated', 'hash#mark', 'quo"te', "quo'te",
+            'back\\slash', 'caf\u00e9', 'x'.repeat(257),
+        ],
+    },
+    lfsgoal: {
+        good: ['ec_4_2', '3', 'default=2,backup=ec_8_2,iso=1', '2,images=3', 'import=x'],
+        bad: [
+            ',', '2,', 'a b', 'ec-4-2', 'x'.repeat(33), 'rootdir=2', 'none=2', 'backup=', '=2', '2,3',
+            'backup=2,backup=3', '-r', 'a;b', '2\n3', 'images=2=3',
         ],
     },
     path: {
@@ -164,6 +242,27 @@ function check(field, value) {
     assert.ok(field.regex || field.validator, `${field.name} is checked`);
     return field.regex ? field.regex.test(value) : field.validator(value);
 }
+for (const value of [
+    'sfspassword=Secret.1', 'ro,SfsMd5Pass=0123abcd', '-o ro -o xfspassword=x', 'password=x', 'leilfsmd5pass=0',
+]) {
+    let result = add.byName.lfsoptions.validator(value);
+    assert.match(result, /^Use the field Password for the password, not a mount option: \w+$/, `the password is refused as mount option: ${value}`);
+}
+for (const [value, name] of [
+    ...['_netdev', 'auto', 'bg', 'defaults', 'fail', 'fg', 'group', 'noauto', 'nofail', 'nouser', 'owner', 'user',
+        'users', 'x-systemd.automount', 'x-gvfs-show', 'NoFail'].map((word) => [word, word]),
+    ['comment=x', 'comment'], ['ro, nofail', 'nofail'], ['-o ro -o _netdev', '_netdev'],
+]) {
+    assert.strictEqual(
+        add.byName.lfsoptions.validator(value),
+        `Leave out this option, it is only for /etc/fstab: ${name}`,
+        `an option of /etc/fstab is refused: ${value}`,
+    );
+}
+for (const value of ['user_id=0', 'autoconf', 'xattr', 'sfsioretries=120', 'noatime']) {
+    assert.strictEqual(add.byName.lfsoptions.validator(value), true, `${value} is not one of them`);
+}
+assert.notStrictEqual(add.byName.lfsoptions.validator('_other'), true, 'no other option can start with _');
 for (const [name, { good, bad, refused }] of Object.entries(values)) {
     let field = add.byName[name];
     for (const value of good) {

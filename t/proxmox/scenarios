@@ -1,0 +1,505 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Leil Storage OÜ
+#
+# What the storage plugin tests of Proxmox VE do not cover: the settings and
+# commands of this plugin, and failures of LeilFS. Runs on the containers that
+# "run up" started. Prints TAP. Usage: scenarios [part of a test name]
+
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+S=${LEILFS_TEST_STORAGE:-leil1}
+ONLY=${1:-}
+count=0
+failed=0
+trap 'compose start leil-master chunkserver1 chunkserver2 chunkserver3 >/dev/null 2>&1' EXIT
+
+compose() {
+    docker compose -f "$here/compose.yml" ${LEILFS_TEST_COMPOSE:+-f "$LEILFS_TEST_COMPOSE"} "$@"
+}
+# Runs a script on a node, with the name of the storage in $S and its mount
+# point in $M. The node is node1, or $NODE.
+sh_on_node() {
+    compose exec -T -e "S=$S" -e "M=/mnt/pve/$S" "${NODE:-node1}" bash -euo pipefail -s
+}
+# check <name> <function>: the function prints what went wrong, and fails.
+check() {
+    local name=$1 out status=0 start=$SECONDS
+    [[ $name == *"$ONLY"* ]] || return 0
+    count=$((count + 1))
+    out=$("$2" 2>&1) || status=$?
+    [[ $status == 0 || $out != *'is busy'* ]] || out+=$'\nin use by:\n'$(holders 2>&1)
+    if ((status == 0)); then
+        echo "ok $count - $name ($((SECONDS - start))s)"
+    else
+        failed=$((failed + 1))
+        echo "not ok $count - $name"
+        sed 's/^/#   /' <<<"$out" | tail -25
+    fi
+}
+# Prints what keeps the storage busy on node1.
+holders() {
+    sh_on_node <<'END'
+for p in /proc/[0-9]*; do
+    ls -l $p/fd $p/cwd $p/root 2>/dev/null | grep -F " $M" | sed "s|^|${p#/proc/} $(tr '\0' ' ' < $p/cmdline 2>/dev/null | cut -c1-80): |" || true
+done
+grep -H . /sys/block/loop*/loop/backing_file 2>/dev/null || true
+END
+}
+wait_active() {
+    local end=$((SECONDS + ${1:-90}))
+    until sh_on_node <<<'pvesm status --storage "$S" | grep -q " active "' 2>/dev/null; do
+        ((SECONDS < end)) || { echo "the storage did not become active"; return 1; }
+        sleep 2
+    done
+}
+
+# What an earlier run left behind that was interrupted.
+clean_up() {
+    for NODE in node1 node2; do
+        sh_on_node <<'END' >/dev/null 2>&1
+set +e
+for i in $(qm list | awk '$1 ~ /^8[0-9][0-9]$/ {print $1}'); do qm stop "$i"; qm destroy "$i" --purge; done
+for i in $(pct list | awk '$1 ~ /^8[0-9][0-9]$/ {print $1}'); do pct stop "$i"; pct destroy "$i" --purge; done
+rm -rf "$M"/images/8[0-9][0-9]
+END
+    done
+    unset NODE
+}
+
+# --- settings
+
+# The master lets a client in if any line of the exports allows it. So the
+# folder with the password must not be below one that is open to everybody.
+exports() { compose exec -T leil-master sh -c 'cat > /etc/leil/leil-exports.cfg && leil-master reload' >/dev/null 2>&1; }
+t_password() {
+    local status=0
+    sh_on_node <<<'mkdir -p /mnt/leil-root; mountpoint -q /mnt/leil-root || leil-mount -H leil-master /mnt/leil-root >/dev/null 2>&1'
+    printf '%s\n' '* /pve rw,alldirs,maproot=0' '* /secret rw,maproot=0,password=Pa=ss!w0rd' '* . rw' | exports
+    password_test || status=$?
+    printf '%s\n' '* / rw,alldirs,maproot=0' '* . rw' | exports
+    return "$status"
+}
+password_test() {
+    sleep 2
+    sh_on_node <<'END'
+mkdir -p /mnt/leil-root; mountpoint -q /mnt/leil-root || leil-mount -H leil-master /mnt/leil-root >/dev/null 2>&1
+mkdir -p /mnt/leil-root/secret
+trap 'set +e; pvesm remove pw >/dev/null 2>&1 || true; umount /mnt/pve/pw 2>/dev/null || true' EXIT
+if printf 'wrong-one\n' | pvesm add leilfs pw --lfsmaster leil-master --lfssubfolder /secret --nodes node1 --password >/dev/null 2>&1 \
+    && pvesm status --storage pw 2>/dev/null | grep -q ' active '; then echo 'a wrong password mounts'; exit 1; fi
+pvesm remove pw >/dev/null 2>&1 || true
+pvesm add leilfs pw --lfsmaster leil-master --lfssubfolder /secret --nodes node1 --password 'Pa=ss!w0rd' >/dev/null
+pvesm status --storage pw | grep -q ' active ' || { echo 'the right password does not mount'; exit 1; }
+! grep -q 'w0rd' /etc/pve/storage.cfg || { echo 'the password is in storage.cfg'; exit 1; }
+! ps axww -o args | grep -v grep | grep -q 'w0rd' || { echo 'the password is in the process list'; exit 1; }
+END
+}
+t_goal() {
+    sh_on_node <<'END'
+trap 'set +e; pvesm set "$S" --delete lfsgoal,lfstrashtime >/dev/null 2>&1; leil setgoal -r 2 "$M" >/dev/null; leil settrashtime -r 0 "$M" >/dev/null' EXIT
+pvesm set "$S" --lfsgoal default=2,backup=3 --lfstrashtime 3600
+for _ in $(seq 30); do pve-leilfs status "$S" | grep -q 'goal and trash time are set' && break; sleep 2; done
+leil getgoal "$M/dump" | grep -qE ': *3$' || { leil getgoal "$M/dump"; exit 1; }
+leil getgoal "$M/images" | grep -qE ': *2$' || { leil getgoal "$M/images"; exit 1; }
+touch "$M/dump/new-file"; leil getgoal "$M/dump/new-file"; leil gettrashtime "$M/dump/new-file"
+leil getgoal "$M/dump/new-file" | grep -qE ': *3$'
+leil gettrashtime "$M/dump/new-file" | grep -qE ': *3600$'
+rm -f "$M/dump/new-file"
+END
+}
+t_quota() {
+    sh_on_node <<'END'
+R=/mnt/leil-root; mkdir -p $R; mountpoint -q $R || leil-mount -H leil-master $R >/dev/null 2>&1
+trap 'set +e; leil setquota -d 0 0 0 0 $R/pve; pvesm set "$S" --delete lfsquota' EXIT
+whole=$(pvesm status --storage "$S" | awk 'NR==2{print $4}')
+leil setquota -d 0 $((20 * 1024 * 1024 * 1024)) 0 0 $R/pve
+pvesm set "$S" --lfsquota 1
+for _ in $(seq 45); do now=$(pvesm status --storage "$S" | awk 'NR==2{print $4}'); [ "$now" = $((20 * 1024 * 1024)) ] && break; sleep 2; done
+echo "size $now KiB, without the quota $whole KiB"
+[ "$now" = $((20 * 1024 * 1024)) ]
+END
+}
+
+t_quota_full() {
+    sh_on_node <<'END'
+R=/mnt/leil-root; mkdir -p $R; mountpoint -q $R || leil-mount -H leil-master $R >/dev/null 2>&1
+mkdir -p $R/small; leil setgoal 1 $R/small >/dev/null; leil setquota -d 0 $((400 * 1024 * 1024)) 0 0 $R/small
+trap 'set +e; qm destroy 815 --purge >/dev/null 2>&1; pvesm remove small; umount /mnt/pve/small 2>/dev/null; leil setquota -d 0 0 0 0 $R/small' EXIT
+pvesm add leilfs small --lfsmaster leil-master --lfssubfolder /small --lfsquota 1 --lfssnapshots 1 --content images --nodes node1
+qm create 815 --memory 64 --scsihw virtio-scsi-single --scsi0 small:1 >/dev/null
+D=/mnt/pve/small/images/815/vm-815-disk-0.raw
+dd if=/dev/urandom of=/root/pattern bs=1M count=64 status=none
+dd if=/root/pattern of="$D" conv=notrunc,fsync bs=1M status=none
+if timeout 120 dd if=/dev/zero of="$D" seek=64 count=900 bs=1M conv=notrunc,fsync 2>/tmp/full; then echo 'the quota does not stop a write'; exit 1; fi
+cat /tmp/full; grep -qiE 'quota|no space' /tmp/full
+cmp -n $((64 * 1024 * 1024)) /root/pattern "$D"
+pvesm status --storage small; pvesm status --storage small | grep -q ' active '
+leil setquota -d 0 $((3 * 1024 * 1024 * 1024)) 0 0 $R/small
+timeout 120 dd if=/root/pattern of="$D" seek=512 bs=1M conv=notrunc,fsync status=none || { echo 'no write with a larger quota'; exit 1; }
+qm snapshot 815 s1 >/dev/null; qm rollback 815 s1 >/dev/null
+cmp -n $((64 * 1024 * 1024)) /root/pattern "$D"
+END
+}
+
+# A copy counts with its full size, and LeilFS refuses all writes to a folder
+# that is over its quota. A snapshot must not bring a running guest there.
+t_quota_snapshot() {
+    sh_on_node <<'END'
+R=/mnt/leil-root; mkdir -p $R; mountpoint -q $R || leil-mount -H leil-master $R >/dev/null 2>&1
+mkdir -p $R/small; leil setgoal 1 $R/small >/dev/null; leil setquota -d 0 $((1000 * 1024 * 1024)) 0 0 $R/small
+trap 'set +e; for i in 818 817 816; do qm stop $i; qm destroy $i --purge; done >/dev/null 2>&1; pvesm remove small; umount /mnt/pve/small 2>/dev/null; leil setquota -d 0 0 0 0 $R/small' EXIT
+pvesm add leilfs small --lfsmaster leil-master --lfssubfolder /small --lfssnapshots 1 --content images --nodes node1
+qm create 816 --memory 64 --scsihw virtio-scsi-single --scsi0 small:1 --scsi1 small:1 >/dev/null
+I=/mnt/pve/small/images
+for d in 0 1; do dd if=/dev/urandom of=$I/816/vm-816-disk-$d.raw bs=1M count=256 conv=notrunc,fsync status=none; done
+writes() { dd if=/dev/urandom of=$I/816/vm-816-disk-$1.raw bs=1M count=4 seek=70 conv=notrunc,fsync status=none; }
+qm start 816 >/dev/null
+
+# 512 of 1000 MiB are used: the copy of the first disk fits, the second does not
+if qm snapshot 816 s1 >/tmp/out 2>&1; then echo 'the snapshot was not refused'; leil repquota -a /mnt/pve/small; exit 1; fi
+grep -q "has no room for a copy of 'vm-816-disk-1.raw'" /tmp/out || { cat /tmp/out; exit 1; }
+[ "$(ls $I/816)" = $'vm-816-disk-0.raw\nvm-816-disk-1.raw' ] || { ls $I/816; exit 1; }
+[ "$(qm listsnapshot 816 | wc -l)" = 1 ] || { qm listsnapshot 816; exit 1; }
+qm status 816 --verbose | grep -q 'qmpstatus: running' || { echo 'the guest does not run anymore'; exit 1; }
+writes 0; writes 1
+
+# with room for both
+leil setquota -d 0 $((1100 * 1024 * 1024)) 0 0 $R/small
+qm snapshot 816 s1 >/dev/null; writes 0; writes 1
+qm stop 816 >/dev/null; qm rollback 816 s1 >/dev/null; writes 0; writes 1; qm delsnapshot 816 s1 >/dev/null
+
+# linked clones
+qm create 817 --memory 64 --scsihw virtio-scsi-single --scsi0 small:1 >/dev/null
+dd if=/dev/urandom of=$I/817/vm-817-disk-0.raw bs=1M count=256 conv=notrunc,fsync status=none
+qm template 817 >/dev/null
+qm clone 817 818 >/dev/null; qm destroy 818 --purge >/dev/null
+leil setquota -d 0 $((1000 * 1024 * 1024)) 0 0 $R/small
+if qm clone 817 818 >/tmp/out 2>&1; then echo 'the clone was not refused'; exit 1; fi
+grep -q "has no room for a copy of 'base-817-disk-0.raw'" /tmp/out || { cat /tmp/out; exit 1; }
+[ ! -e $I/818 ] || { ls $I/818; exit 1; }
+writes 0; writes 1
+END
+}
+
+# --- raw snapshots and clones
+
+t_rollback() {
+    sh_on_node <<'END'
+qm create 801 --name rollback --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null
+trap 'set +e; qm destroy 801 --purge >/dev/null 2>&1' EXIT
+D=$M/images/801/vm-801-disk-0.raw
+put() { printf '%s' "$1" | dd of="$D" bs=1 conv=notrunc,fsync status=none; }
+get() { dd if="$D" bs=1 count=5 status=none; }
+for i in 1 2 3 4 5; do
+    put first; qm snapshot 801 s1 >/dev/null
+    put secon; get >/dev/null; ls "$M/images/801" >/dev/null
+    qm rollback 801 s1 >/dev/null
+    [ "$(get)" = first ] || { echo "round $i: the old contents are back late: $(get)"; exit 1; }
+    put third; sleep 1.2
+    [ "$(get)" = third ] || { echo "round $i: a write after the rollback is lost"; exit 1; }
+    qm delsnapshot 801 s1 >/dev/null
+done
+ls "$M/images/801"; [ "$(ls "$M/images/801")" = vm-801-disk-0.raw ]
+END
+}
+t_linked_clone() {
+    sh_on_node <<'END'
+qm create 802 --name template --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" --scsi1 "$S:1" >/dev/null
+trap 'set +e; qm stop 803 >/dev/null; for i in 803 804 805 802; do qm destroy $i --purge >/dev/null 2>&1; done' EXIT
+qm template 802 >/dev/null 2>&1
+for i in 803 804 805; do qm clone 802 $i >/dev/null || exit 1; done
+for i in 803 804 805; do [ "$(ls "$M/images/$i" | wc -l)" = 2 ] || { ls "$M/images/$i"; exit 1; }; done
+qm destroy 802 --purge >/dev/null; qm start 803 >/dev/null; qm status 803 | grep -q running
+END
+}
+t_many_snapshots() {
+    sh_on_node <<'END'
+qm create 812 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null
+trap 'set +e; qm destroy 812 --purge >/dev/null 2>&1' EXIT
+D=$M/images/812/vm-812-disk-0.raw
+get() { dd if="$D" bs=1 count=3 status=none; }
+for i in 01 02 03 04 05 06 07 08 09 10; do
+    printf 'n%s' $i | dd of="$D" conv=notrunc,fsync status=none; qm snapshot 812 s$i >/dev/null
+done
+for i in 02 04 06 08 10; do qm delsnapshot 812 s$i >/dev/null; done
+for i in 09 03 07 01 05; do qm rollback 812 s$i >/dev/null; [ "$(get)" = n$i ] || { echo "snapshot s$i has $(get)"; exit 1; }; done
+for i in 01 03 05 07 09; do qm delsnapshot 812 s$i >/dev/null; done
+[ "$(get)" = n05 ]; ls "$M/images/812"; [ "$(ls "$M/images/812")" = vm-812-disk-0.raw ]
+END
+}
+t_both_nodes() {
+    local n
+    for n in node1 node2; do
+        NODE=$n sh_on_node <<'END' &
+for _ in $(seq 10); do pvesm alloc "$S" 814 '' 64M >/dev/null; done
+END
+    done
+    wait
+    sh_on_node <<'END'
+n=$(pvesm list "$S" --vmid 814 | grep -c ':814/'); echo "$n disks, 20 were created"
+for i in $(pvesm list "$S" --vmid 814 | awk '/:814\//{print $1}'); do pvesm free "$i" >/dev/null; done
+[ "$n" = 20 ] && [ ! -e "$M/images/814" ]
+END
+}
+t_leftovers() {
+    sh_on_node <<'END'
+for i in 1 2 3; do
+    qm create 806 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null; ls "$M/images/806" >/dev/null
+    qm snapshot 806 now >/dev/null; qm destroy 806 --purge >/dev/null
+    [ ! -e "$M/images/806" ] || { ls "$M/images/806"; exit 1; }
+done
+END
+}
+t_container() {
+    sh_on_node <<'END'
+T=$(pveam list local | awk '/alpine.*amd64/{print $1}' | tail -1)
+[ -n "$T" ] || { pveam update >/dev/null 2>&1 || true; pveam download local "$(pveam available --section system 2>/dev/null | awk '/alpine.*amd64/{print $2}' | tail -1)" >/dev/null; T=$(pveam list local | awk '/alpine.*amd64/{print $1}' | tail -1); }
+trap 'set +e; pct stop 807 >/dev/null 2>&1; pct destroy 807 --purge >/dev/null 2>&1' EXIT
+pct create 807 "$T" --rootfs "$S:1" --memory 128 --hostname test --unprivileged 1
+pct start 807
+pct exec 807 -- sh -c 'echo one > /mark; sync'
+pct snapshot 807 s1
+pct exec 807 -- sh -c 'echo two > /mark; sync'
+pct stop 807; pct rollback 807 s1; pct start 807
+[ "$(pct exec 807 -- cat /mark)" = one ] || { echo "after the rollback: $(pct exec 807 -- cat /mark)"; exit 1; }
+pct stop 807; e2fsck -fn "$M/images/807/vm-807-disk-0.raw" 2>&1 | tail -1
+END
+}
+
+# --- the package
+
+# LEILFS_TEST_OLD_DEB: an earlier package, to test the upgrade from that one.
+t_upgrade() {
+    if [[ -n ${LEILFS_TEST_OLD_DEB:-} ]]; then
+        compose cp "$LEILFS_TEST_OLD_DEB" node1:/root/old-version.deb >/dev/null 2>&1
+    fi
+    sh_on_node <<'END'
+new=$(ls /root/libpve-storage-custom-leilfs-perl_*_all.deb)
+if [ -e /root/old-version.deb ]; then
+    if [ "$(dpkg-deb -f /root/old-version.deb Version | cut -d. -f1-2)" != "$(dpkg-deb -f "$new" Version | cut -d. -f1-2)" ]; then
+        cp /etc/pve/storage.cfg /root/storage.cfg
+        pvesm set "$S" --delete lfssnapshots; umount "$M"
+    fi
+    dpkg -i --force-downgrade /root/old-version.deb >/dev/null 2>&1; pvesm status >/dev/null 2>&1
+fi
+trap 'set +e; [ ! -e /root/storage.cfg ] || { cp /root/storage.cfg /etc/pve/storage.cfg; rm /root/storage.cfg; }; rm -f /root/old-version.deb; qm stop 816 >/dev/null; qm destroy 816 --purge >/dev/null' EXIT
+echo "from $(dpkg-query -W -f '${Version}' libpve-storage-custom-leilfs-perl) to $(dpkg-deb -f "$new" Version)"
+qm create 816 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null; qm start 816 >/dev/null
+P=$(pgrep -f "leil-mount.* $M\$" | head -1); [ -n "$P" ]
+dpkg -i "$new" >/dev/null 2>&1; sleep 12
+[ "$P" = "$(pgrep -f "leil-mount.* $M\$" | head -1)" ] || { echo 'the upgrade changed the mount under a guest'; exit 1; }
+qm status 816 | grep -q running; pvesm status --storage "$S" | grep -q ' active '
+curl -ks https://localhost:8006/ > /tmp/page; [ "$(grep -c 'leilfs.*\.js' /tmp/page)" = 1 ] || { grep -i leilfs /tmp/page; echo 'the form is not on the page once'; exit 1; }
+END
+}
+t_reinstall() {
+    sh_on_node <<'END'
+new=$(ls /root/libpve-storage-custom-leilfs-perl_*_all.deb)
+trap 'set +e; dpkg -i "$new" >/dev/null 2>&1' EXIT
+dpkg -r libpve-storage-custom-leilfs-perl >/dev/null 2>&1; sleep 5
+grep -q "^leilfs: $S\$" /etc/pve/storage.cfg || { echo 'the storage is gone from storage.cfg'; exit 1; }
+pvesm status 2>/dev/null | grep -qE '^local .* active ' || { echo 'the other storages do not work without the package'; exit 1; }
+for _ in $(seq 30); do curl -ks https://localhost:8006/ > /tmp/page && [ -s /tmp/page ] && break; sleep 1; done
+! grep -qi leilfs /tmp/page || { echo 'the form is still on the page'; exit 1; }
+dpkg -i "$new" >/dev/null 2>&1; pvesm status --storage "$S" | grep -q ' active '
+END
+}
+
+# --- the mount
+
+t_services() {
+    sh_on_node <<'END'
+qm create 808 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null; qm start 808 >/dev/null
+trap 'set +e; qm stop 808 >/dev/null; qm destroy 808 --purge >/dev/null' EXIT
+P=$(pgrep -f "leil-mount.* $M\$" | head -1)
+systemctl restart pvestatd pvedaemon pveproxy; sleep 5
+[ "$P" = "$(pgrep -f "leil-mount.* $M\$" | head -1)" ] || { echo 'leil-mount was restarted with the services'; exit 1; }
+qm status 808 | grep -q running && ls "$M/images/808" >/dev/null
+END
+}
+t_remount() {
+    sh_on_node <<'END'
+qm create 809 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null; qm start 809 >/dev/null
+trap 'set +e; qm stop 809 >/dev/null 2>&1; qm destroy 809 --purge >/dev/null; pvesm set "$S" --delete lfsoptions; pve-leilfs remount "$S" >/dev/null' EXIT
+pvesm set "$S" --lfsoptions sfsioretries=40
+if pve-leilfs remount "$S" 2>&1; then echo 'remounted under a running guest'; exit 1; fi
+qm stop 809; sleep 2; pve-leilfs remount "$S"
+pgrep -af "leil-mount.* $M\$" | grep -q sfsioretries=40
+END
+}
+t_dead_mount() {
+    sh_on_node <<'END'
+pkill -KILL -f "leil-mount.* $M\$"
+for _ in $(seq 45); do ls "$M/images" >/dev/null 2>&1 && break; sleep 2; done
+ls "$M/images" >/dev/null; [ "$(findmnt -n "$M" | wc -l)" = 1 ]
+END
+}
+t_removed() {
+    sh_on_node <<'END'
+pvesm add leilfs gone --lfsmaster leil-master --lfssubfolder /pve --content iso
+pvesm status --storage gone | grep -q ' active '
+pvesm remove gone
+for _ in $(seq 110); do mountpoint -q /mnt/pve/gone || exit 0; sleep 2; done
+echo 'still mounted after 220 seconds'; exit 1
+END
+}
+
+# --- failures of LeilFS
+
+# $1: what happens after the VM has written, $2: seconds before it is undone
+outage() {
+    sh_on_node <<'END' || return 1
+qm create 810 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null
+dd if=/dev/urandom of=/root/pattern bs=1M count=64 status=none
+dd if=/root/pattern of="$M/images/810/vm-810-disk-0.raw" bs=1M conv=notrunc,fsync status=none
+END
+    compose stop -t 5 "$1" >/dev/null 2>&1
+    (sleep "$2"; compose start "$1" >/dev/null 2>&1) &
+    local status=0
+    sh_on_node <<'END' || status=$?
+D=$M/images/810/vm-810-disk-0.raw
+trap 'set +e; qm destroy 810 --purge >/dev/null 2>&1' EXIT
+echo 3 > /proc/sys/vm/drop_caches
+timeout 200 dd if=/root/pattern of="$D" bs=1M seek=100 conv=notrunc,fsync status=none || { echo 'a write failed'; exit 1; }
+timeout 200 cmp -n $((64 * 1024 * 1024)) /root/pattern "$D" || { echo 'the data from before is not right'; exit 1; }
+timeout 200 cmp -n $((64 * 1024 * 1024)) /root/pattern <(tail -c +$((100 * 1024 * 1024 + 1)) "$D") || { echo 'the data written in the meantime is not right'; exit 1; }
+END
+    wait
+    return "$status"
+}
+t_chunkserver_lost() { outage chunkserver2 90; }
+t_erasure_coding() {
+    local status=0
+    compose exec -T leil-master sh -c 'grep -q "ec21" /etc/leil/leil-goals.cfg ||
+        echo "21 ec21 : \$ec(2,1)" >> /etc/leil/leil-goals.cfg; leil-master reload' >/dev/null 2>&1
+    sleep 2
+    sh_on_node <<'END' || status=1
+pvesm set "$S" --lfsgoal ec21
+for _ in $(seq 45); do leil getgoal "$M/images" | grep -q ': *ec21$' && exit 0; sleep 2; done
+leil getgoal "$M/images"; exit 1
+END
+    ((status)) || outage chunkserver1 60 || status=1
+    sh_on_node <<<'pvesm set "$S" --delete lfsgoal; leil setgoal -r 2 "$M" >/dev/null'
+    return "$status"
+}
+t_node_killed() {
+    local status=0
+    # after the scenario before, it may still wait for the master
+    NODE=node2 wait_active 120 || return 1
+    NODE=node2 sh_on_node <<'END' || return 1
+qm create 813 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null
+D=$M/images/813/vm-813-disk-0.raw
+dd if=/dev/urandom of="$D" bs=1M count=64 conv=notrunc,fsync status=none
+head -c 64M "$D" | sha256sum > "$M/snippets/killed.sum"; sync "$M/snippets/killed.sum"
+nohup sh -c "while :; do dd if=/dev/urandom of=$D bs=1M seek=200 count=64 conv=notrunc status=none; done" >/dev/null 2>&1 &
+sleep 3
+END
+    compose kill node2 >/dev/null 2>&1
+    sh_on_node <<'END' || status=1
+D=$M/images/813/vm-813-disk-0.raw
+timeout 60 head -c 64M "$D" | sha256sum | cmp - "$M/snippets/killed.sum" || { echo 'data that was synced is not there'; exit 1; }
+timeout 60 pvesm status --storage "$S" | grep -q ' active '
+END
+    compose start node2 >/dev/null 2>&1
+    NODE=node2 wait_active 180 || return 1
+    NODE=node2 sh_on_node <<'END' || status=1
+for _ in $(seq 60); do touch /etc/pve/quorum 2>/dev/null && rm /etc/pve/quorum && break; sleep 2; done
+head -c 64M "$M/images/813/vm-813-disk-0.raw" | sha256sum | cmp - "$M/snippets/killed.sum"
+rm -f "$M/snippets/killed.sum"; qm start 813 >/dev/null; qm stop 813 >/dev/null; qm destroy 813 --purge >/dev/null
+END
+    return "$status"
+}
+t_master_restart() { outage leil-master 45 && wait_active 120; }
+t_master_offline() {
+    compose stop -t 5 leil-master >/dev/null 2>&1
+    local status=0
+    sh_on_node <<'END' || status=$?
+start=$SECONDS
+timeout 60 pvesm status > /tmp/status 2>&1 || true
+took=$((SECONDS - start)); cat /tmp/status; echo "took ${took}s"
+grep -qE "^$S .* inactive " /tmp/status && grep -qE '^local .* active ' /tmp/status && [ "$took" -lt 30 ]
+END
+    compose start leil-master >/dev/null 2>&1
+    wait_active 120 || return 1
+    return "$status"
+}
+t_shutdown_order() {
+    # servers of LeilFS on the node itself, with the setting of the user guide
+    NODE=node2 sh_on_node <<'END' || return 1
+mkdir -p /etc/leil /var/lib/leil-m /var/lib/leil-c /mnt/hdd1
+[ -s /var/lib/leil-m/metadata.sfs ] || cp /opt/leilfs/metadata.sfs.empty /var/lib/leil-m/metadata.sfs
+printf 'WORKING_USER = root\nWORKING_GROUP = root\nDATA_PATH = /var/lib/leil-m\nEXPORTS_FILENAME = /etc/leil/exports\n' > /etc/leil/master
+printf '* / rw,alldirs,maproot=0\n' > /etc/leil/exports
+printf 'WORKING_USER = root\nWORKING_GROUP = root\nDATA_PATH = /var/lib/leil-c\nMASTER_HOST = localhost\nHDD_CONF_FILENAME = /etc/leil/hdd\nHDD_LEAVE_SPACE_DEFAULT = 20MiB\n' > /etc/leil/chunkserver
+echo /mnt/hdd1 > /etc/leil/hdd
+[ -e /srv/disk1 ] || { truncate -s 2G /srv/disk1; mkfs.ext4 -q /srv/disk1; echo '/srv/disk1 /mnt/hdd1 ext4 loop,nofail 0 0' >> /etc/fstab; }
+for n in master chunkserver; do
+    printf '[Unit]\nAfter=network-online.target\nWants=remote-fs-pre.target\nBefore=remote-fs-pre.target\n%s\n[Service]\nType=forking\nExecStart=/usr/bin/leil-%s -c /etc/leil/%s start\nExecStop=/usr/bin/leil-%s -c /etc/leil/%s stop\n[Install]\nWantedBy=multi-user.target\n' \
+        "$([ $n = chunkserver ] && printf 'WantsMountsFor=/mnt/hdd1\nAssertPathIsMountPoint=/mnt/hdd1')" $n $n $n $n > /etc/systemd/system/leil-$n.service
+done
+systemctl daemon-reload; mountpoint -q /mnt/hdd1 || mount /mnt/hdd1
+systemctl enable --now leil-master leil-chunkserver 2>/dev/null; sleep 5
+# a disk that goes away does not stop the server, and it does not start without it
+systemctl stop mnt-hdd1.mount || true; umount -l /mnt/hdd1 2>/dev/null || true; sleep 1; systemctl is-active leil-chunkserver
+systemctl stop leil-chunkserver; mv /srv/disk1 /srv/disk1.away
+if systemctl start leil-chunkserver 2>/dev/null; then echo 'the chunkserver starts without its disk'; mv /srv/disk1.away /srv/disk1; exit 1; fi
+mv /srv/disk1.away /srv/disk1; systemctl start leil-chunkserver; mountpoint -q /mnt/hdd1; sleep 3
+mkdir -p /mnt/t; leil-mount -H localhost /mnt/t >/dev/null 2>&1; mkdir -p /mnt/t/pve; umount /mnt/t
+pvesm add leilfs own --lfsmaster localhost --lfssubfolder /pve --nodes node2 --content images
+qm create 811 --memory 64 --scsihw virtio-scsi-single --scsi0 own:1 --onboot 1 --startup down=10 >/dev/null; qm start 811 >/dev/null
+systemctl list-units --no-legend 'pve-leilfs-mnt-pve-own.scope' | grep -q running
+date +%s > /root/before-shutdown
+END
+    compose stop node2 >/dev/null 2>&1
+    compose start node2 >/dev/null 2>&1
+    local end=$((SECONDS + 180)) status=0
+    until NODE=node2 sh_on_node <<<'pvesm status --storage own | grep -q " active " && qm status 811 | grep -q running' 2>/dev/null; do
+        ((SECONDS < end)) || { echo 'the storage or the guest did not come back after the restart'; status=1; break; }
+        sleep 3
+    done
+    NODE=node2 sh_on_node <<'END' || status=1
+# All starts of a container have the boot ID of the machine: no "-b -1" here.
+journalctl --no-pager --since "@$(cat /root/before-shutdown)" | sed '/running in system mode/,$d' > /tmp/shutdown
+line() { grep -nE "$1" /tmp/shutdown | tail -1 | cut -d: -f1; }
+guests=$(line 'Stopped pve-guests.service'); scope=$(line 'Stopped pve-leilfs-mnt-pve-own.scope')
+server=$(line 'Stopping leil-master.service'); disk=$(line 'Unmounting mnt-hdd1.mount')
+echo "lines of the log: guests $guests, storage $scope, server $server, disk $disk"
+! grep -iE 'target is busy|Failed unmounting mnt-hdd1' /tmp/shutdown
+[ "$guests" -lt "$scope" ] && [ "$scope" -lt "$server" ] && [ "$server" -lt "$disk" ]
+END
+    NODE=node2 sh_on_node <<'END'
+set +e
+qm stop 811 >/dev/null 2>&1; qm destroy 811 --purge >/dev/null 2>&1; pvesm remove own >/dev/null 2>&1
+umount /mnt/pve/own 2>/dev/null; systemctl disable --now leil-chunkserver leil-master 2>/dev/null; true
+END
+    return "$status"
+}
+
+clean_up
+check "password: a wrong one is refused, the right one is not shown" t_password
+check "goal and trash time reach the folders and new files" t_goal
+check "quota of the subfolder is the size of the storage" t_quota
+check "a full quota stops writes, and nothing else" t_quota_full
+check "a snapshot or clone that would exceed the quota is refused" t_quota_snapshot
+check "snapshot, rollback and writes right after it, five times" t_rollback
+check "ten snapshots, deleted and rolled back in any order" t_many_snapshots
+check "linked clones of a template with two disks" t_linked_clone
+check "both nodes create 10 disks of one guest at the same time" t_both_nodes
+check "a VM removed right after a snapshot leaves nothing behind" t_leftovers
+check "container: snapshot, rollback, clean file system" t_container
+check "upgrade of the package under a running guest" t_upgrade
+check "package removed and installed again" t_reinstall
+check "a restart of the Proxmox VE services keeps the mount" t_services
+check "remount: refused under a guest, then done with new options" t_remount
+check "a dead mount is replaced" t_dead_mount
+check "a removed storage is unmounted" t_removed
+check "one chunkserver lost while writing and reading" t_chunkserver_lost
+check "... with erasure coding" t_erasure_coding
+check "master away for 45 seconds while writing and reading" t_master_restart
+check "master away: only this storage is offline, status is quick" t_master_offline
+check "a node is killed: what it synced is on the other one" t_node_killed
+check "shutdown and start of a node with its own LeilFS servers" t_shutdown_order
+echo "1..$count"
+((failed == 0)) || { echo "# $failed of $count failed"; exit 1; }
