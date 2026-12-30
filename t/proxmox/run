@@ -110,7 +110,16 @@ suite() {
 }
 guest() {
     on node1 test-guest-image /var/lib/guest-image/guest.qcow2 >"$results/guest-image.log" 2>&1
-    suite suite-guest --tags storage-plugin-guest --qga-image /var/lib/guest-image/guest.qcow2
+    local image=/var/lib/guest-image/guest.qcow2 log=$results/suite-guest.log
+    suite suite-guest --tags storage-plugin-guest --qga-image "$image" && return 0
+    # The tests give up when the guest is silent for 3 seconds. On a machine
+    # with a slow disk that happens while they write 2 GiB. Any other failure
+    # counts at once, and so does this one if it happens twice.
+    grep -q '^>  not ok ' "$log" || return 1
+    ! grep '^>  not ok ' "$log" | grep -vq 'QEMU guest agent is not running' || return 1
+    echo "The guest did not answer in time. Second and last attempt:"
+    cp "$log" "$results/suite-guest-first.log"
+    suite suite-guest --tags storage-plugin-guest --qga-image "$image"
 }
 
 unit() {
