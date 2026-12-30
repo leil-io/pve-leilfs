@@ -229,8 +229,7 @@ storage needs them. Otherwise it stops them first when the node shuts down,
 while guests still run: guests lose writes, disks of the chunkserver cannot be
 unmounted ("target is busy"), and the shutdown can take minutes.
 
-Do this once on every node that runs LeilFS servers, while all disks of the
-chunkserver are mounted:
+Do this once on every node that runs LeilFS servers:
 
     pve-leilfs servers          # which servers run here, and is the order right?
     pve-leilfs servers --fix    # set the order for those that need it
@@ -253,10 +252,33 @@ of its own. If you entered the disks of the chunkserver for the master by hand,
 take them out again: with them, one missing disk keeps the master from starting,
 and the whole storage is down.
 
-Run it again after you added a disk. After the next shutdown, check that no
-disk was busy:
+The command takes the disks from the list of disks of the chunkserver, and says
+if one of them is not mounted. Run it again after you added a disk or took one
+out. After the next shutdown, check that no disk was busy:
 
     journalctl -b -1 | grep -iE 'busy|failed unmounting'
+
+<a id="network-disks"></a>
+**Network disks.** Some disks of a chunkserver come over the network, for
+example with iSCSI, and have the option `_netdev` in `/etc/fstab`. systemd
+mounts them after `remote-fs-pre.target`, so the chunkserver cannot be ordered
+before it: systemd would leave out the mount, and the chunkserver would not
+start after a reboot. The same is true for a service with
+`After=remote-fs.target`; take that line out, if the service does not need it.
+Otherwise `pve-leilfs servers --fix` writes nothing for this service and says
+why. Order it before the mounts of the storages themselves:
+
+    systemctl list-units --type=scope 'pve-leilfs-*'    # the names of the mounts
+    systemctl edit <service>
+
+    [Unit]
+    Before=pve-leilfs-mnt-pve-leil1.scope
+    WantsMountsFor=/mnt/hdd1 /mnt/san1
+    AssertPathIsMountPoint=/mnt/hdd1
+    AssertPathIsMountPoint=/mnt/san1
+
+Name the mounts of all LeilFS storages of the node in the line `Before`, and add
+new ones. `pve-leilfs servers` checks this setting, too.
 
 If the servers run in containers, the command only reports them. Enter the
 lines yourself for the service that runs the containers, with
@@ -267,14 +289,17 @@ disks is missing.
 The lines with the disks have a second use. They make the chunkserver wait for
 its disks when the node starts. Without them, and with disks that have the
 option `nofail` in `/etc/fstab`, the chunkserver can start first, find empty
-folders, and report the data of those disks as missing.
+folders, and report the data of those disks as missing. The other side of it:
+the guests of the node start after its LeilFS servers, so a dead disk, for which
+systemd waits 90 seconds, or a server that starts slowly delays them.
 
 If one of these disks is dead or missing when the chunkserver starts, it does
 not start at all, and its log says "asserts failed". That is on purpose: it must
 not write into the empty folder where the disk should be. To start it with the
 other disks, take the disk out of the list of disks of the chunkserver and out
 of both kinds of lines in the file named above, run `systemctl daemon-reload`,
-then start the service. LeilFS makes the missing copies again from the other
+then start the service. `pve-leilfs servers` reports a service that has such a
+file and does not run. LeilFS makes the missing copies again from the other
 servers, if the goal allows it.
 
 A disk that fails while the chunkserver runs does not stop it: it goes on with

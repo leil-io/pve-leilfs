@@ -425,9 +425,9 @@ END
     wait_active 120 || return 1
     return "$status"
 }
-t_shutdown_order() {
-    # servers of LeilFS on the node itself, with the order that the command sets
-    NODE=node2 sh_on_node <<'END' || return 1
+# Servers of LeilFS on node2 itself, with one disk, and without any settings.
+own_servers() {
+    NODE=node2 sh_on_node <<'END'
 mkdir -p /etc/leil /var/lib/leil-m /var/lib/leil-c /mnt/hdd1
 [ -s /var/lib/leil-m/metadata.sfs ] || cp /opt/leilfs/metadata.sfs.empty /var/lib/leil-m/metadata.sfs
 printf 'WORKING_USER = root\nWORKING_GROUP = root\nDATA_PATH = /var/lib/leil-m\nEXPORTS_FILENAME = /etc/leil/exports\n' > /etc/leil/master
@@ -440,9 +440,78 @@ for n in master chunkserver; do
         $n $n $n $n > /etc/systemd/system/test-$n.service
 done
 systemctl daemon-reload; mountpoint -q /mnt/hdd1 || mount /mnt/hdd1
-systemctl enable --now test-master test-chunkserver 2>/dev/null; sleep 5
-# the command finds them, whatever their names are, and sets the order
 rm -rf /etc/systemd/system/test-*.service.d; systemctl daemon-reload
+systemctl enable --now test-master test-chunkserver 2>/dev/null; sleep 5
+END
+}
+restart_node2() {
+    NODE=node2 sh_on_node <<<'date +%s > /root/before-shutdown'
+    compose stop node2 >/dev/null 2>&1
+    compose start node2 >/dev/null 2>&1
+}
+# Goes in front of a script: the log of the last shutdown, and the last line
+# in it that matches. All starts of a container have the boot ID of the
+# machine: no "-b -1" here.
+SHUTDOWN_LOG='
+journalctl --no-pager --since "@$(cat /root/before-shutdown)" | sed "/running in system mode/,\$d" > /tmp/shutdown
+line() { grep -nE "$1" /tmp/shutdown | tail -1 | cut -d: -f1; }
+'
+t_server_disks() {
+    own_servers || return 1
+    NODE=node2 sh_on_node <<'END' || return 1
+says() { pve-leilfs servers "${@:2}" > /tmp/servers 2>&1 && status=0 || status=$?; grep -qF -- "$1" /tmp/servers || { echo "not said: $1"; cat /tmp/servers; exit 1; }; }
+file=/etc/systemd/system/test-chunkserver.service.d/pve-leilfs.conf
+disk() { [ -e "/srv/$1" ] || { truncate -s 1G "/srv/$1"; mkfs.ext4 -q "/srv/$1"; }; mkdir -p "$2"; echo "/srv/$1 ${2// /\\040} ext4 $3 0 0" >> /etc/fstab; systemctl daemon-reload; }
+started() { systemctl show -p ActiveEnterTimestampMonotonic test-chunkserver test-master; }
+# a disk of the list that is not mounted, with a space in its name
+disk disk2 '/mnt/hdd 2' loop,nofail
+echo '/mnt/hdd 2/chunks' >> /etc/leil/hdd
+before=$(started)
+says '/mnt/hdd 2 is in its list of disks, but it is not mounted'; [ $status = 1 ]
+says "that '--fix' cannot solve" --fix; [ $status = 1 ]
+grep -qx 'AssertPathIsMountPoint=/mnt/hdd 2' $file
+[ "$before" = "$(started)" ] || { echo '--fix started a server again'; exit 1; }
+! mountpoint -q '/mnt/hdd 2' || { echo '--fix mounted a disk under the running server'; exit 1; }
+if systemctl restart test-chunkserver 2>/dev/null && ! mountpoint -q '/mnt/hdd 2'; then echo 'it starts without its disk'; exit 1; fi
+systemctl start test-chunkserver
+# ... that is taken out of the list
+echo /mnt/hdd1 > /etc/leil/hdd; systemctl restart test-chunkserver; sleep 3
+says 'it does not start without /mnt/hdd 2, which is not one of its disks'
+pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
+! grep -q 'hdd 2' $file; pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
+umount '/mnt/hdd 2'; sed -i '/disk2/d' /etc/fstab
+# a disk that comes over the network: the order cannot be set, and a file that sets it is removed
+disk san1 /mnt/san1 loop,nofail,_netdev; mount /mnt/san1
+echo /mnt/san1 >> /etc/leil/hdd; systemctl restart test-chunkserver; sleep 3
+says 'but also after mnt-san1.mount'
+says "removed $file" --fix; [ $status = 1 ]
+says "cannot set the order, because it is ordered after mnt-san1.mount" --fix; [ ! -e $file ]
+# what the user guide says for this case
+printf '[Unit]\nBefore=pve-leilfs-mnt-pve-leil1.scope\nWantsMountsFor=/mnt/hdd1 /mnt/san1\nAssertPathIsMountPoint=/mnt/hdd1\nAssertPathIsMountPoint=/mnt/san1\n' > ${file%/*}/network.conf
+systemctl daemon-reload; pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
+END
+    restart_node2
+    local status=0
+    NODE=node2 wait_active 180 || status=1
+    NODE=node2 sh_on_node <<<"$SHUTDOWN_LOG"'
+for i in $(seq 30); do systemctl -q is-active test-chunkserver && break; sleep 2; done
+systemctl is-active test-master test-chunkserver mnt-hdd1.mount mnt-san1.mount
+if journalctl --no-pager --since "@$(cat /root/before-shutdown)" | grep -E "ordering cycle|Assertion failed"; then exit 1; fi
+scope=$(line "Stopped pve-leilfs-mnt-pve-leil1.scope"); server=$(line "Stopping test-chunkserver.service"); disk=$(line "Unmounting mnt-san1.mount")
+echo "lines of the log: storage $scope, server $server, disk $disk"
+[ "$scope" -lt "$server" ] && [ "$server" -lt "$disk" ]
+' || status=1
+    NODE=node2 sh_on_node <<'END'
+set +e
+systemctl disable --now test-chunkserver test-master 2>/dev/null; umount /mnt/san1; sed -i '/san1/d' /etc/fstab; systemctl daemon-reload; true
+END
+    return "$status"
+}
+t_shutdown_order() {
+    # with the order that the command sets
+    own_servers || return 1
+    NODE=node2 sh_on_node <<'END' || return 1
+# the command finds them, whatever their names are, and sets the order
 ! pve-leilfs servers > /tmp/servers; grep -c WARN /tmp/servers | grep -qx 3
 pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
 pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
@@ -463,19 +532,14 @@ systemctl list-units --no-legend 'pve-leilfs-mnt-pve-own.scope' | grep -q runnin
 # a stand-in for Proxmox Backup Server, which keeps a file of its datastore open
 printf '[Service]\nExecStart=/bin/sh -c "exec 9>/mnt/pve/own/lock; exec sleep infinity"\n' > /run/systemd/system/proxmox-backup-proxy.service
 systemctl daemon-reload; systemctl start proxmox-backup-proxy
-date +%s > /root/before-shutdown
 END
-    compose stop node2 >/dev/null 2>&1
-    compose start node2 >/dev/null 2>&1
+    restart_node2
     local end=$((SECONDS + 180)) status=0
     until NODE=node2 sh_on_node <<<'pvesm status --storage own | grep -q " active " && qm status 811 | grep -q running' 2>/dev/null; do
         ((SECONDS < end)) || { echo 'the storage or the guest did not come back after the restart'; status=1; break; }
         sleep 3
     done
-    NODE=node2 sh_on_node <<'END' || status=1
-# All starts of a container have the boot ID of the machine: no "-b -1" here.
-journalctl --no-pager --since "@$(cat /root/before-shutdown)" | sed '/running in system mode/,$d' > /tmp/shutdown
-line() { grep -nE "$1" /tmp/shutdown | tail -1 | cut -d: -f1; }
+    NODE=node2 sh_on_node <<<"$SHUTDOWN_LOG$(cat <<'END'
 guests=$(line 'Stopped pve-guests.service'); scope=$(line 'Stopped pve-leilfs-mnt-pve-own.scope')
 server=$(line 'Stopping test-master.service'); disk=$(line 'Unmounting mnt-hdd1.mount')
 backup=$(line 'Stopped proxmox-backup-proxy.service')
@@ -483,6 +547,7 @@ echo "lines of the log: guests $guests, backup $backup, storage $scope, server $
 ! grep -iE 'target is busy|Failed unmounting mnt-(hdd1|pve-own)' /tmp/shutdown
 [ "$guests" -lt "$scope" ] && [ "$backup" -lt "$scope" ] && [ "$scope" -lt "$server" ] && [ "$server" -lt "$disk" ]
 END
+)" || status=1
     NODE=node2 sh_on_node <<'END'
 set +e
 qm stop 811 >/dev/null 2>&1; qm destroy 811 --purge >/dev/null 2>&1; systemctl stop proxmox-backup-proxy
@@ -515,5 +580,6 @@ check "master away for 45 seconds while writing and reading" t_master_restart
 check "master away: only this storage is offline, status is quick" t_master_offline
 check "a node is killed: what it synced is on the other one" t_node_killed
 check "shutdown and start of a node with its own LeilFS servers" t_shutdown_order
+check "... with disks that are missing, removed, or come over the network" t_server_disks
 echo "1..$count"
 ((failed == 0)) || { echo "# $failed of $count failed"; exit 1; }

@@ -41,92 +41,50 @@ if (
     exit(2);
 }
 
-# Reports the servers of LeilFS on this node, if there are any. Returns those
-# whose order is not right and can be set.
-sub report_servers {
-    my ($servers) = @_;
+# Without the rights of root, the processes of other users, the password files
+# and the storage configuration cannot be read.
+if ($PVE::Storage::Custom::LeilFSPlugin::Servers::EUID != 0) {
+    print STDERR "pve-leilfs has to be run as root\n";
+    exit(2);
+}
 
-    return if !@$servers;
-    my @wrong;
+# Reports the servers of LeilFS on this node, if there are any.
+sub report_servers {
+    my $report = PVE::Storage::Custom::LeilFSPlugin::Servers::report();
+    return $report if !$report->{lines}->@*;
 
     print "LeilFS servers on node " . PVE::INotify::nodename() . ":\n";
-    for my $server (@$servers) {
-        my ($role, $kind, $name) = @$server{qw(role kind name)};
-        $name =~ s/[^\x21-\x7e]/?/g;
+    printf("  %-4s  %s\n", uc($_->[0]), $_->[1]) for $report->{lines}->@*;
 
-        my $line = sub { printf("  %-4s  %s\n", $_[0], $_[1]); };
-        if ($kind eq 'container') {
-            $line->('INFO', "$role: runs in a container. Set the order for the service that runs"
-                    . " the containers, for example docker.service, see the user guide");
-            next;
-        } elsif ($kind eq 'guest') {
-            $line->('WARN', "$role: runs in the guest $name of this node. This node stops it"
-                    . " together with the other guests, which may still need it");
-            next;
-        } elsif ($kind ne 'service') {
-            $line->('INFO', "$role: is not run by a service, so its order cannot be set");
-            next;
-        }
+    return $report;
+}
 
-        my $problems = eval { PVE::Storage::Custom::LeilFSPlugin::Servers::check($server) };
-        if (my $err = $@) {
-            chomp $err;
-            $line->('WARN', "$role ($name): $err");
-            next;
-        }
-        if ($problems->{order}) {
-            $line->('WARN', "$role ($name): on shutdown, it can be stopped before the guests");
-        } else {
-            $line->('OK', "$role ($name): on shutdown, it is stopped after the guests and the"
-                    . " storages");
-        }
-        $line->('WARN', "$role ($name): $_ can be unmounted while it runs, and it can start"
-                . " without it")
-            for $problems->{disks}->@*;
-        $line->('WARN', "$role ($name): RequiresMountsFor stops all of it when $_ fails. Take this"
-                . " disk out of that line, 'systemctl cat $name' shows the file")
-            for $problems->{required}->@*;
-        push @wrong, $server
-            if $problems->{order} || $problems->{disks}->@* || $problems->{required}->@*;
-    }
-
-    return @wrong;
+sub hint {
+    my ($report) = @_;
+    print "Run 'pve-leilfs servers --fix' to correct what it can.\n" if $report->{fixes}->@*;
 }
 
 if ($command eq 'servers') {
-    my $servers = PVE::Storage::Custom::LeilFSPlugin::Servers::find();
-    if (!@$servers) {
+    my $report = report_servers();
+    if (!$report->{lines}->@*) {
         print "no servers of LeilFS run on this node\n";
         exit(0);
     }
-    my @wrong = report_servers($servers);
     if (!$fix) {
-        print "Run 'pve-leilfs servers --fix' to set the order.\n" if @wrong;
-        exit(@wrong ? 1 : 0);
-    }
-    if (!@wrong) {
-        print "nothing to change\n";
-        exit(0);
+        hint($report);
+        exit($report->{fixes}->@* || $report->{open} ? 1 : 0);
     }
 
-    eval {
-        for my $server (@wrong) {
-            my $file = PVE::Storage::Custom::LeilFSPlugin::Servers::fix($server);
-            print "wrote $file\n";
-            print "  the service now needs: " . join(' ', $server->{disks}->@*) . "\n"
-                if $server->{disks}->@*;
-        }
-        my $active =
-            PVE::Storage::Custom::LeilFSPlugin::Servers::activate(map { $_->{name} } @wrong);
-        print $active
-            ? "The next shutdown of this node uses the new order.\n"
-            : "Reboot this node once. The shutdown after that uses the new order.\n";
-    };
-    if (my $err = $@) {
-        print STDERR $err;
-        exit(1);
+    my $errors = [];
+    if ($report->{fixes}->@*) {
+        (my $lines, $errors) = PVE::Storage::Custom::LeilFSPlugin::Servers::fix($report);
+        print "$_\n" for @$lines;
+        print STDERR "$_\n" for @$errors;
+    } else {
+        print "nothing to change\n";
     }
-    exit(0);
+    print "There are findings above that '--fix' cannot solve.\n" if $report->{open};
+    exit(@$errors || $report->{open} ? 1 : 0);
 }
 
 for my $storeid (@ARGV) {
@@ -175,7 +133,7 @@ my @storeids = @ARGV;
 my $all = !@ARGV;
 if (!@storeids) {
     print "no storage of type '" . $plugin->type() . "' is configured\n";
-    report_servers(PVE::Storage::Custom::LeilFSPlugin::Servers::find());
+    hint(report_servers());
     exit(0);
 }
 
@@ -203,9 +161,7 @@ for my $storeid (@storeids) {
     }
 }
 
-if ($all && report_servers(PVE::Storage::Custom::LeilFSPlugin::Servers::find())) {
-    print "Run 'pve-leilfs servers --fix' to set the order.\n";
-}
+hint(report_servers()) if $all;
 
 exit($failed);
 
@@ -309,11 +265,19 @@ F</etc/systemd/system/E<lt>serviceE<gt>.d/pve-leilfs.conf>. It stops, starts
 or restarts none of them. To undo it, delete the files and run C<systemctl
 daemon-reload>.
 
-The setting also names the disks that the server uses at that moment, and the
-service does not start anymore if one of them is missing: a chunkserver must
-not write into the empty folder where a disk should be. A disk that fails while
-the server runs does not stop it. Run the command while all disks are mounted. Run it again after disks were added. After a disk was
-taken out for good, delete the file and run it again.
+The setting also names the disks of the server, and the service does not start
+anymore if one of them is missing: a chunkserver must not write into the empty
+folder where a disk should be. A disk that fails while the server runs does not
+stop it. For a chunkserver, these are the disks in its list, see
+L<leil-hdd.cfg(5)>, and those that it uses. A disk of the list that is not
+mounted is reported. Run the command again after disks were added to the list
+or taken out of it.
+
+A server whose disks come over the network, with C<_netdev> in F</etc/fstab>, or
+whose service is ordered after F<remote-fs.target>, cannot be ordered this way:
+systemd would leave out one of the units. The command says so, writes nothing
+for this server, and removes its own file if there is one. The user guide shows
+the setting for this case.
 
 Servers that run in containers are reported, but not changed: set the order
 for the service that runs the containers, as the user guide describes.
@@ -321,10 +285,10 @@ for the service that runs the containers, as the user guide describes.
 =head1 EXIT STATUS
 
 B<status>: 0 if no finding is a C<FAIL>, 1 if one is. B<remount>: 0 if the
-storage is mounted with its current settings, 1 if not. B<servers>: 0 if no
-order is left to be set, 1 if there is one or setting it failed. All: 2 if the
-command was not called correctly, the plugin is not loaded or there is no
-storage configuration to read.
+storage is mounted with its current settings, 1 if not. B<servers>: 0 if
+nothing is wrong or left to be done, 1 if there is something, also something
+that B<--fix> cannot do. All: 2 if the command was not called correctly or not
+by root, the plugin is not loaded or there is no storage configuration to read.
 
 =head1 SEE ALSO
 

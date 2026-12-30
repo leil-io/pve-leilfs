@@ -2062,6 +2062,10 @@ require PVE::Network;
 \$PVE::Storage::Custom::LeilFSPlugin::STATE_DIR = '$tmp/state';
 \$PVE::Storage::Custom::LeilFSPlugin::LOCK_DIR = '$tmp/lock';
 \$PVE::Storage::Custom::LeilFSPlugin::UMOUNT = '$bin/umount';
+require PVE::Storage::Custom::LeilFSPlugin::Servers;
+\$PVE::Storage::Custom::LeilFSPlugin::Servers::EUID = -e '$tmp/not-root' ? 1000 : 0;
+\$PVE::Storage::Custom::LeilFSPlugin::Servers::PROC = '$tmp/no-proc';
+\$PVE::Storage::Custom::LeilFSPlugin::Servers::UNIT_DIR = '$tmp/no-units';
 *PVE::Cluster::check_cfs_is_mounted = sub { return !-e '$tmp/no-cfs' };
 \$PVE::Storage::Custom::LeilFSPlugin::CRED_DIR = '$tmp/priv/storage';
 \$PVE::Storage::Custom::LeilFSPlugin::SYSTEMD_RUNTIME_DIR = '$tmp/no-systemd';
@@ -2157,6 +2161,14 @@ EOF
         ($status, $output) = $run->('servers', @$args);
         is_deeply([$status, $output], [2, $usage], "servers does not take '@$args'");
     }
+    write_file("$tmp/not-root", '');
+    for my $args (['servers'], ['servers', '--fix'], ['status'], ['remount', 'cmd']) {
+        ($status, $output) = $run->(@$args);
+        is_deeply([$status, $output], [2, "pve-leilfs has to be run as root\n"], "not without root: @$args");
+    }
+    ($status, $output) = $run->('help');
+    is_deeply([$status, $output], [0, $usage], '... but the help is for everybody');
+    unlink("$tmp/not-root");
 
     write_file("$tmp/no-cfs", '');
     ($status, $output) = $run->('status');

@@ -4,7 +4,11 @@ libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
     LeilFS: it reports whether systemd stops them after the guests and the
     storages, and with --fix it sets that order. In the wrong order, a
     shutdown takes minutes, guests lose writes and the disks of a
-    chunkserver are busy. "pve-leilfs status" reports the same.
+    chunkserver are busy. "pve-leilfs status" reports the same. It checks
+    all disks in the list of a chunkserver, also those that are not mounted,
+    and does not change a server whose disks come over the network, for
+    which this order is not possible.
+  * "pve-leilfs" has to be run as root, and says so.
   * Stop Proxmox Backup Server, if it runs on the node, before a LeilFS
     storage is unmounted. It keeps files of its datastores open. For a
     storage that is mounted, this takes effect with its next mount.

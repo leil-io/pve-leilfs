@@ -9,7 +9,7 @@
 |---|---|
 | `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `leil`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
-| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 22 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 29 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
+| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 24 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 30 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
 | G5 to G10 | passed once with LeilFS 5.13.0, on one Linux machine without Proxmox VE, with `qemu-io` or `fio` in place of a guest. Not checked: G6 on a client before 5.10.0 |
 | The user guide section "Two servers that stand in for each other": loss of the machine with the master, the steps by hand, a running guest, restore from Proxmox Backup Server 4.2.16, return of the machine; `umount -f -l` with programs that hang | tried once by hand on 29 December 2026, in the containers of `t/proxmox` |
 | **Everything below on real servers** | **open** |
@@ -706,7 +706,8 @@ On a node that runs a chunkserver, or a master, whose disks have `nofail` in
 `/etc/fstab`:
 
 1. `pve-leilfs servers` finds every server and all disks of the chunkserver.
-   Compare with the list of disks of the chunkserver.
+   Compare with the list of disks of the chunkserver, also for SMR drives
+   (`zonefs:`), where it has to name the mount of the data, too.
 2. `pve-leilfs servers --fix`. Expected: no service was restarted
    (`systemctl show -p ActiveEnterTimestamp <service>` before and after).
    `pve-leilfs servers` reports `OK` only.
@@ -714,11 +715,15 @@ On a node that runs a chunkserver, or a master, whose disks have `nofail` in
    is busy" and no "Failed unmounting" on the console, all disks unmounted.
 4. After the start, the chunkserver runs with all disks.
 5. Unplug one disk while the node is off, and start it. Expected: the node
-   starts, the chunkserver does not. Follow the user guide to start it without
-   the disk.
+   starts, the chunkserver does not, and `pve-leilfs servers` says so and names
+   the disk. Follow the user guide to start it without the disk.
 6. With Proxmox Backup Server on the node and a datastore on the storage:
    `systemctl show -p Before 'pve-leilfs-mnt-*.scope'` names its two services,
    and test 3 passes as well.
+7. If there is a chunkserver with disks from the network (`_netdev` in
+   `/etc/fstab`): `pve-leilfs servers --fix` writes nothing for it and names the
+   mount. Set the order from the user guide ("Network disks"), reboot, and
+   repeat test 3. Expected: the chunkserver runs with all disks after it.
 
 ## Result
 
