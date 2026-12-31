@@ -22,6 +22,8 @@ libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
     mounting. If a storage was unmounted in the moment in which a Proxmox VE
     service activated it, they were left there on the local disk, and the
     storage stayed offline until somebody removed them.
+  * Refuse /var/lib/lxcfs as the mount point of a storage. The plugin took the
+    file system there for its own, and removing the storage unmounted it.
   * "pve-leilfs status" says when the password of the master is among the
     mount options. Setting the password is refused while the option is still
     there: with both, no node could mount the storage again.

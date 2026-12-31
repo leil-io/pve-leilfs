@@ -109,9 +109,12 @@ our $LOCK_DIR = '/run/lock';
 # of another type on the mount point of a storage is never used or unmounted.
 our $MOUNT_FSTYPE_RE = qr/^fuse(?:\.|$)/;
 
-# Never mount on or below these directories ...
+# Never mount on or below these directories. /var/lib/lxcfs is a FUSE mount that
+# containers need. As the mount point of a storage, it would be taken for the
+# mount of this storage, and unmounted with it.
 my @PROTECTED_TREES = qw(
     /bin /boot /dev /etc /lib /lib32 /lib64 /libx32 /proc /root /run /sbin /sys /usr
+    /var/lib/lxcfs
 );
 # ... or exactly on these.
 my @PROTECTED_DIRS = qw(
@@ -1177,10 +1180,11 @@ my sub write_state {
     my ($storeid, $state) = @_;
 
     eval {
-        File::Path::make_path($STATE_DIR);
+        File::Path::make_path($STATE_DIR, { mode => 0755 });
         PVE::Tools::file_set_contents(
             state_file($storeid),
             join("\n", $state->@{qw(path mount attributes)}) . "\n",
+            0644,
         );
     };
     warn "storage '$storeid': unable to record the mount on '$state->{path}' - $@" if $@;
@@ -2122,6 +2126,11 @@ sub diagnose {
 
     if (my ($program) = $try->(\&find_leil_mount)) {
         $add->('ok', "mount program: $program");
+        my $cache_limit = eval { (mount_arguments($scfg, $storeid))[2] };
+        $add->('warn', "it does not know the option '$cache_limit'. Its read cache can take most"
+                . ' of the memory of this node. Install a current LeilFS client, then run'
+                . " 'pve-leilfs remount $storeid' when no guest on this node uses the storage")
+            if defined($cache_limit) && !mount_program_knows($program, $cache_limit);
     }
     if (my $purpose = needs_leil_tool($scfg)) {
         if (my ($tool) = $try->(sub { find_leil_tool($purpose) })) {

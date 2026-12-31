@@ -739,7 +739,7 @@ On a node that runs a chunkserver, or a master, whose disks have `nofail` in
 ## Result
 
 Version 0.4.0 at commit `20c633c` (G1 to G10 and tests 2 to 8 and 13 at
-`3645e58`, with the same plugin), by Sergei Saltanov, 30 and 31 December 2026:
+`3645e58`, with the same plugin), by @ss-leil, 30 and 31 December 2026:
 Proxmox VE 9.3.1 on three nodes, LeilFS 5.13.0 with one master and six
 chunkservers, everything in virtual machines. The full report:
 <https://github.com/leil-io/pve-leilfs/pull/5#issuecomment-8248179983>.

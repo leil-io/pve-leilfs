@@ -172,7 +172,7 @@ each storage. When the memory of a node runs out, the kernel can end the
 process, and all guests of the node lose their disks. The plugin therefore
 mounts with `readcachemaxsizepercentage=10`, unless `lfsoptions` has this
 option with another value. `leil-mount` needs about 1 GB on top. A client that
-does not have the option gets none, and the log says so.
+does not have the option gets none, and the log and `pve-leilfs status` say so.
 
 The limit also replaces a value in `/etc/leil/leil-mount.cfg`, because options
 on the command line win over that file. To use another one, set it for the
@@ -222,6 +222,9 @@ node could mount the storage again, so the password alone is refused:
 
     pvesm set leil1 --password --lfsoptions <the other options>
     pvesm set leil1 --password --delete lfsoptions     # if there are no others
+
+Proxmox VE 9.0 before `libpve-storage-perl` 9.0.16 does not tell the plugin
+enough to refuse the password alone. `pve-leilfs status` reports it there.
 
 In the form: type it into Password and remove it from Mount Options before
 saving.
@@ -580,7 +583,7 @@ time it writes the file.
 | `the process of an earlier mount is still running (systemd unit 'pve-leilfs-....scope')` | The file system was unmounted, but its process did not exit within five seconds. Check `systemctl status` of the unit. If no guest uses the old mount anymore, stop the unit; the plugin then mounts again. |
 | `the mount on '...' does not answer` | The master takes connections, but the mount does not answer within two seconds. This is so for some time after the master was away, or when it hangs. The storage comes back by itself, and pvestatd goes on without it until then. |
 | `directory '...' does not exist or is unreachable` while `findmnt` shows the mount | The mount answers with an error. `pve-leilfs status` shows which one. |
-| `leil-mount does not know the option 'readcachemaxsizepercentage=10'` | The LeilFS client of this node is old, and its read cache has [no limit](#limit-of-the-read-cache). Install a current one. |
+| `leil-mount does not know the option 'readcachemaxsizepercentage=10'` | The LeilFS client of this node is old, and its read cache has [no limit](#limit-of-the-read-cache). `pve-leilfs status` says so, too. Install a current one, then `pve-leilfs remount <ID>`. |
 | `mount not removed on node '...'` | The storage was removed while its mount was in use. The timer unmounts it once it is free. |
 
 Useful commands: `pve-leilfs status`, `pvesm status`, `findmnt <path>`,

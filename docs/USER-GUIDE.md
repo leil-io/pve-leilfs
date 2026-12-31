@@ -667,8 +667,10 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 When you report a problem to Leil Storage (<support@leil.io>), include the
 versions (`pveversion -v | head -3`, `dpkg -S "$(command -v leil-mount || command -v sfsmount)"`),
 the section of the storage in `/etc/pve/storage.cfg`, the output of
-`pve-leilfs status` and the log lines above from the node concerned. None of
-these contains the password of the storage.
+`pve-leilfs status` and the log lines above from the node concerned. Look at the
+section of the storage before you send it: if it has `sfspassword=` or
+`sfsmd5pass=` among its options, from an earlier version, replace the value. The
+other parts do not contain the password.
 
 <a id="master-away"></a>
 ### After the master was away

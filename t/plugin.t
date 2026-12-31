@@ -486,6 +486,7 @@ my @bad_paths = (
     # system directories
     '/etc', '/etc/pve', '/usr/local/leilfs', '/run/leilfs', '/root/leilfs', '/proc/x', '/dev/shm/x',
     '/mnt', '/mnt/pve', '/var', '/var/lib', '/var/lib/vz', '/tmp', '/home', '/srv',
+    '/var/lib/lxcfs', '/var/lib/lxcfs/proc',
 );
 ok(eval { $class->can('assert_valid_path')->($_); 1 }, "path '$_' is valid") for @good_paths;
 for my $path (@bad_paths) {
@@ -1552,6 +1553,18 @@ unlink($mount_log, $umount_log);
 $class->activate_storage('changed', $changed, {});
 my @record = read_lines("$tmp/state/changed");
 is($record[0], "$tmp/mnt/changed", 'the record of a mount has the mount point');
+{
+    my $umask = umask(0);
+    $class->deactivate_storage('changed', $changed, {});
+    rename("$tmp/state", "$tmp/state-before");
+    $class->activate_storage('changed', $changed, {});
+    is_deeply([map { sprintf('%04o', (stat($_))[2] & 07777) } "$tmp/state", "$tmp/state/changed"], ['0755', '0644'], 'only root can write the records, whatever the umask is');
+    umask($umask);
+    unlink($mount_log, $umount_log);
+    $class->deactivate_storage('changed', $changed, {});
+    $class->activate_storage('changed', $changed, {});
+    unlink($umount_log);
+}
 is($record[1], ($mount_arguments->($changed, 'changed'))[1], '... and the checksum of the arguments');
 
 $warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) for 1 .. 3 });
@@ -2143,6 +2156,14 @@ leil_calls();
     ) or diag(explain($broken));
     install_leil('usr-bin');
     $master_answers = 1;
+
+    my $no_option = qr/^warn: it does not know the option 'readcachemaxsizepercentage=10'\. Its read cache can take most of the memory of this node\. Install a current LeilFS client, then run 'pve-leilfs remount diag' when no guest on this node uses the storage$/m;
+    unlike(join("\n", $report->('diag', $diag)->@*), qr/does not know/, 'a client that knows the limit is not reported');
+    write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho '    -o readcachesize=N'\n", 0755);
+    like(join("\n", $report->('diag', $diag)->@*), $no_option, 'an old client that does not is');
+    unlike(join("\n", $report->('diag', { $diag->%*, lfsoptions => 'readcachemaxsizepercentage=5' })->@*), qr/^warn: it does not know/m,
+        '... but not for a storage with a limit of its own');
+    install_leil_mount('usr-bin');
 
     local $probe_result = sub { return undef };
     like(join("\n", $report->('diag', $diag)->@*), qr/^fail: the mount does not answer within 2 seconds$/m, 'a mount that does not answer');
