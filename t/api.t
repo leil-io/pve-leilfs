@@ -62,6 +62,8 @@ make_path("$tmp/bin", "$tmp/state", "$tmp/lock", "$tmp/priv");
 
 my $mounts_file = "$tmp/mounts";
 my $mount_log = "$tmp/leil-mount.log";
+# what the plugin adds to every mount, unless the storage has a limit of its own
+my $limit = '-o readcachemaxsizepercentage=10';
 my $umount_log = "$tmp/umount.log";
 
 sub write_file {
@@ -82,6 +84,10 @@ sub read_lines {
 write_file($mounts_file, "/dev/sda1 / ext4 rw 0 0\n");
 write_file("$tmp/bin/leil-mount", <<"EOF", 0755);
 #!/bin/sh
+if [ "\$1" = --help ]; then
+    echo '    -o readcachemaxsizepercentage=P  specifies the maximum percentage of system memory for the read cache (default: 60%)'
+    exit 0
+fi
 echo "\$*" >> $mount_log
 for path in "\$@"; do :; done
 echo "leilfs#master:9421 \$path fuse rw 0 0" >> $mounts_file
@@ -228,7 +234,7 @@ ok(!stored('s1'), 'and nothing was stored');
 is($err, '', 'create') or diag($warnings);
 is_deeply(
     [read_lines($mount_log)],
-    ["-H leil-master.example.com -P 9421 -S /pve -o ro -o cache=1 $path"],
+    ["-H leil-master.example.com -P 9421 -S /pve -o ro -o cache=1 $limit $path"],
     'the storage was mounted once, with its settings',
 );
 like($storage_cfg, qr/^leilfs: s1\n/m, 'the section is in the configuration');
@@ -289,7 +295,7 @@ is(scalar(read_lines($mount_log)), 1, '... and is not mounted again by itself');
 ok(!-e $umount_log, '... or unmounted');
 
 ok(eval { $class->remount('s1', stored('s1')); 1 }, 'remount, as pve-leilfs remount does it') or diag($@);
-is((read_lines($mount_log))[-1], "-H 192.0.2.7 -P 9500 -S /pve $path", '... mounts with the new master and port');
+is((read_lines($mount_log))[-1], "-H 192.0.2.7 -P 9500 -S /pve $limit $path", '... mounts with the new master and port');
 is_deeply([read_lines($umount_log)], [$path], '... after one unmount');
 unlink($umount_log);
 
@@ -328,7 +334,7 @@ my $old_options = '-o ro -o cache=1, x y=2';
 is($err, '', 'create with settings in the forms of 0.1.x');
 is_deeply(
     [read_lines($mount_log)],
-    ["-H sfs_master_1.local -P 9421 -S /pve -o ro -o cache=1 -o x -o y=2 $tmp/mnt/old1"],
+    ["-H sfs_master_1.local -P 9421 -S /pve -o ro -o cache=1 -o x -o y=2 $limit $tmp/mnt/old1"],
     'mounted with "-S /pve" and one "-o" per option',
 );
 is(stored('old1')->{lfsoptions}, $old_options, 'the options are stored as given');
@@ -420,7 +426,7 @@ unlink($mount_log, $leil_log);
 is($err, '', 'create with a password and the new settings') or diag($warnings);
 is_deeply([read_lines($pw_file)], ['sfspassword=Secret.1'], 'the password is in its file');
 unlike($storage_cfg, qr/Secret|password/, 'and not in the configuration');
-is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file $tmp/mnt/pw1"],
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file $limit $tmp/mnt/pw1"],
     'the storage was mounted with the password file');
 is_deeply(
     [read_lines($leil_log)],

@@ -41,7 +41,7 @@ cluster.
 
 ## Installation
 
-    apt install ./libpve-storage-custom-leilfs-perl_0.3.0_all.deb
+    apt install ./libpve-storage-custom-leilfs-perl_0.4.0_all.deb
 
 The Proxmox VE services load the plugin by themselves, guests keep running.
 Reload the web interface in the browser.
@@ -54,6 +54,10 @@ mounted. What changes for a storage that exists:
 - A node warns once when a storage is mounted with other settings than it
   has now, and `pve-leilfs remount <ID>` mounts it again with the current
   ones. Nothing is unmounted by itself for that, as in 0.2.0.
+- A storage that is mounted has no [limit of its read
+  cache](#limit-of-the-read-cache) yet. The log says so once, and `pve-leilfs
+  status` until it is mounted again: `pve-leilfs remount <ID>` on each node
+  when no guest on it uses the storage, or a reboot.
 - A password among the mount options (`sfspassword`, `sfsmd5pass`) is no
   longer accepted when a storage is added or changed: use the new setting
   `password`, see [Refused mount options](#refused-mount-options) for how to
@@ -66,7 +70,7 @@ mounted. What changes for a storage that exists:
 
 ### Upgrade from 0.1.x (0.1.1 or 0.1.2)
 
-    apt install ./libpve-storage-custom-leilfs-perl_0.3.0_all.deb
+    apt install ./libpve-storage-custom-leilfs-perl_0.4.0_all.deb
     apt install --reinstall pve-manager
 
 The second command restores the original files of the web interface. The form
@@ -161,6 +165,20 @@ are numbers or switches (`lfsport`, `lfstrashtime`, `lfsquota`,
 `lfssnapshots`): Proxmox VE itself ignores a line with a value they cannot
 have, with a warning, and the default is used.
 
+### Limit of the read cache
+
+`leil-mount` can use up to 60 % of the memory of a node for its read cache, for
+each storage. When the memory of a node runs out, the kernel can end the
+process, and all guests of the node lose their disks. The plugin therefore
+mounts with `readcachemaxsizepercentage=10`, unless `lfsoptions` has this
+option with another value. `leil-mount` needs about 1 GB on top. A client that
+does not have the option gets none, and the log and `pve-leilfs status` say so.
+
+The limit also replaces a value in `/etc/leil/leil-mount.cfg`, because options
+on the command line win over that file. To use another one, set it for the
+storage: `pvesm set <ID> --lfsoptions readcachemaxsizepercentage=5`, together
+with the other options that it has.
+
 ### Refused mount options
 
 These options are refused in `lfsoptions`, whatever their case (`nonempty`,
@@ -199,11 +217,14 @@ once in the log where the password belongs. Messages of the plugin show `***`
 for the value. A storage cannot have both. `sfsdonotrememberpassword` is a
 switch and not a password, and is accepted.
 
-To move a password, set it and take the option out in one step, so that the
-storage never has both:
+To move a password, set it and take the option out in one step. With both, no
+node could mount the storage again, so the password alone is refused:
 
     pvesm set leil1 --password --lfsoptions <the other options>
     pvesm set leil1 --password --delete lfsoptions     # if there are no others
+
+Proxmox VE 9.0 before `libpve-storage-perl` 9.0.16 does not tell the plugin
+enough to refuse the password alone. `pve-leilfs status` reports it there.
 
 In the form: type it into Password and remove it from Mount Options before
 saving.
@@ -387,8 +408,10 @@ that happened to mount the storage, and `systemctl restart pvestatd` would end
 it, under running guests. On shutdown, systemd stops the scope after the guests
 and before the network. If servers of LeilFS run on the node itself, systemd
 has to know that the scope needs them, or it stops them first, under running
-guests: see [LeilFS servers on a Proxmox VE node](docs/USER-GUIDE.md#servers-on-nodes)
-in the user guide.
+guests: `pve-leilfs servers` reports it, and `pve-leilfs servers --fix` sets
+the order, see [LeilFS servers on a Proxmox VE node](docs/USER-GUIDE.md#servers-on-nodes)
+in the user guide. Proxmox Backup Server, if it runs on the node, is stopped
+before the scope, because it keeps files of its datastores open.
 
 After an unmount, the process of `leil-mount` takes a moment to exit, and
 systemd does not start a second scope of the same name. A mount right after
@@ -470,6 +493,7 @@ until the next reboot, as with the network file systems of Proxmox VE.
     pve-leilfs status            # all LeilFS storages
     pve-leilfs status leil1
     pve-leilfs remount leil1
+    pve-leilfs servers           # servers of LeilFS on this node, --fix sets their order
 
 `status` reports what a node knows about its LeilFS storages, and changes
 nothing:
@@ -538,10 +562,13 @@ time it writes the file.
 | `unable to mount storage '...' on '...': leil-mount did not finish within 20s` | `leil-mount` neither mounted nor gave up. Usually the master does not answer, or `leil-mount` stays in the foreground. |
 | `unable to mount storage '...': the password file '...' has unexpected contents` | The file with the password was changed by hand. Set the password again: `pvesm set <ID> --password`. |
 | `the storage has a password, and '...' among its mount options` | Remove `sfspassword` or `sfsmd5pass` from `lfsoptions`, or remove the password. |
+| `the storage has '...' among its mount options, and with a password in both places it cannot be mounted` | Only the password was set, and nothing was changed. Take the option out in the same step: `pvesm set <ID> --password --lfsoptions <the other options>`. |
 | `lfsoptions: the mount option '...' is not accepted for a storage that is added or changed` | The password of the master is among the mount options. Move it in one step: `pvesm set <ID> --password --lfsoptions <the other options>`. |
 | `the password of the master is among its mount options, where every user of a node can read it` | A warning for a storage from an earlier version. It works; move the password as above. |
+| `mountpoint ... is not empty` | There are files in the folder on the local disk where the storage gets mounted, for example written while it was not mounted. Move them away: the node mounts by itself. Empty folders for the content (`images`, `dump`, ...) are not in the way, the plugin removes them. |
 | `the LeilFS tool 'leil' is not installed on node '...'` | A setting of the storage needs the `leil` tool of the LeilFS client, the message says which. |
-| `its settings changed since it was mounted on node '...'` | Master, port, password or mount options were changed. The mount keeps the earlier ones. `pve-leilfs remount <ID>` on that node, when no guest on it uses the storage, or a reboot. |
+| `its settings changed since it was mounted on node '...'` | Master, port, password or mount options were changed. The mount keeps the earlier settings. `pve-leilfs remount <ID>` on that node, when no guest on it uses the storage, or a reboot. |
+| `it was mounted on node '...' without the limit for its read cache` | The storage was mounted by a version before 0.4, or by hand. It works, but can take [too much memory](#limit-of-the-read-cache). `pve-leilfs remount <ID>` as above, or a reboot. |
 | `storage '...' is in use on node '...' and stays mounted as it is` | `pve-leilfs remount` on a node whose guests use the storage. Migrate or stop them first. |
 | `not touching the mount of storage '...': ...` | `pve-leilfs remount` found something wrong before it unmounted, the reason follows. |
 | `Storage '...' is NOT mounted on node '...' now` | `pve-leilfs remount` unmounted, and `leil-mount` did not accept the current settings; its message is in the line before. Correct the settings: the node mounts by itself. |
@@ -554,7 +581,9 @@ time it writes the file.
 | `leil makesnapshot failed: ...` | LeilFS could not make the copy for a snapshot, rollback or clone, its reason follows. |
 | `a file system of type '...' is mounted on '...', which is not a mount of leil-mount` | Something else is mounted on the mount point. If it is a LeilFS mount, see below. |
 | `the process of an earlier mount is still running (systemd unit 'pve-leilfs-....scope')` | The file system was unmounted, but its process did not exit within five seconds. Check `systemctl status` of the unit. If no guest uses the old mount anymore, stop the unit; the plugin then mounts again. |
-| `directory '...' does not exist or is unreachable` while `findmnt` shows the mount | The mount does not answer within two seconds. Usually the master is away or the network to it is: the storage comes back when they do. `pve-leilfs status` tells this apart from a mount whose process is gone. |
+| `the mount on '...' does not answer` | The master takes connections, but the mount does not answer within two seconds. This is so for some time after the master was away, or when it hangs. The storage comes back by itself, and pvestatd goes on without it until then. |
+| `directory '...' does not exist or is unreachable` while `findmnt` shows the mount | The mount answers with an error. `pve-leilfs status` shows which one. |
+| `leil-mount does not know the option 'readcachemaxsizepercentage=10'` | The LeilFS client of this node is old, and its read cache has [no limit](#limit-of-the-read-cache). `pve-leilfs status` says so, too. Install a current one, then `pve-leilfs remount <ID>`. |
 | `mount not removed on node '...'` | The storage was removed while its mount was in use. The timer unmounts it once it is free. |
 
 Useful commands: `pve-leilfs status`, `pvesm status`, `findmnt <path>`,
@@ -637,11 +666,13 @@ to G10 of [TESTING.md](TESTING.md) check them:
 | File | Purpose |
 |---|---|
 | `/usr/share/perl5/PVE/Storage/Custom/LeilFSPlugin.pm` | The storage plugin. |
+| `/usr/share/perl5/PVE/Storage/Custom/LeilFSPlugin/Servers.pm` | Finds the servers of LeilFS on a node, for `pve-leilfs servers`. |
 | `/usr/share/pve-manager/js/leilfs-storage.js` | The form of the web interface. |
 | `/usr/share/pve-leilfs/webui-hook` | Adds and removes the line in `index.html.tpl`. |
 | `/usr/share/pve-leilfs/cleanup-mounts` | Unmounts storages that were removed, run by the timer. |
-| `/usr/sbin/pve-leilfs` | The command for status and remount. |
+| `/usr/sbin/pve-leilfs` | The command for status, remount and servers. |
 | `/etc/pve/priv/storage/<ID>.pw` | The password of a storage, if it has one. |
+| `/etc/systemd/system/<service>.d/pve-leilfs.conf` | Only after `pve-leilfs servers --fix`: the order for a server of LeilFS. It stays when the package is removed, and does no harm then. |
 | `/run/pve-leilfs/<ID>` | What this node mounted the storage with, until the next reboot. |
 | `pve-leilfs-cleanup.timer`, `pve-leilfs-cleanup.service` | systemd units for the above. |
 
@@ -649,7 +680,7 @@ to G10 of [TESTING.md](TESTING.md) check them:
 
 | Path | Contents |
 |---|---|
-| `src/PVE/Storage/Custom/LeilFSPlugin.pm` | The storage plugin. |
+| `src/PVE/Storage/Custom/` | The storage plugin, and the module behind `pve-leilfs servers`. |
 | `www/leilfs-storage.js` | The form of the web interface. |
 | `scripts/` | What the package installs besides the plugin: the command `pve-leilfs` and the helpers `webui-hook` and `cleanup-mounts`. |
 | `debian/` | The Debian packaging, with the systemd units and the trigger for `pve-manager`. |
@@ -658,13 +689,15 @@ to G10 of [TESTING.md](TESTING.md) check them:
 | `TESTING.md` | The tests for a real cluster, with the state of each. |
 | `LICENSE` | The GNU Affero General Public License, version 3. |
 
-**State of version 0.3.0:** its automated tests pass on the storage API
+**State of version 0.4.0:** its automated tests pass on the storage API
 versions 12 to 17. On Proxmox VE 9.3.1 with LeilFS 5.13.0, two nodes in
 containers on one machine, it passes its own tests in
 [t/proxmox](t/proxmox/README.md) and the storage plugin tests of Proxmox VE.
-It has not run on a cluster of real servers yet: the tests in
-[TESTING.md](TESTING.md) are open. Until they have passed, treat the package
-as a preview, and `lfssnapshots` as experimental.
+The tests in [TESTING.md](TESTING.md) passed on a cluster of three nodes and six
+chunkservers, all in virtual machines. What that run found is corrected; the
+corrections are tested in containers only. **It has not run on real servers and
+drives yet**: speed, SMR drives and a failover to a second master are not
+tested. Until they are, treat `lfssnapshots` as experimental.
 
 Releases are built on Debian 13 (trixie) with `make deb`. Every file carries
 an SPDX license line and the copyright line of Leil Storage OÜ; keep both in

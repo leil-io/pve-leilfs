@@ -10,6 +10,7 @@ use PVE::Cluster;
 use PVE::INotify;
 use PVE::JSONSchema;
 use PVE::Storage; # loads the storage plugins, including the one for LeilFS
+use PVE::Storage::Custom::LeilFSPlugin::Servers;
 
 my $plugin = 'PVE::Storage::Custom::LeilFSPlugin';
 
@@ -17,6 +18,7 @@ sub usage {
     my ($to) = @_;
     print {$to} "usage: pve-leilfs status [<storage> ...]\n";
     print {$to} "       pve-leilfs remount <storage>\n";
+    print {$to} "       pve-leilfs servers [--fix]\n";
     print {$to} "       pve-leilfs help\n";
 }
 
@@ -25,9 +27,64 @@ if ($command eq 'help' || $command eq '--help' || $command eq '-h') {
     usage(\*STDOUT);
     exit(0);
 }
-if ($command ne 'status' && $command ne 'remount' || $command eq 'remount' && @ARGV != 1) {
+my $fix = 0;
+if ($command eq 'servers' && @ARGV == 1 && $ARGV[0] eq '--fix') {
+    $fix = 1;
+    shift(@ARGV);
+}
+if (
+    !grep { $command eq $_ } qw(status remount servers)
+    or $command eq 'remount' && @ARGV != 1
+    or $command eq 'servers' && @ARGV
+) {
     usage(\*STDERR);
     exit(2);
+}
+
+# Without the rights of root, the processes of other users, the password files
+# and the storage configuration cannot be read.
+if ($PVE::Storage::Custom::LeilFSPlugin::Servers::EUID != 0) {
+    print STDERR "pve-leilfs has to be run as root\n";
+    exit(2);
+}
+
+# Reports the servers of LeilFS on this node, if there are any.
+sub report_servers {
+    my $report = PVE::Storage::Custom::LeilFSPlugin::Servers::report();
+    return $report if !$report->{lines}->@*;
+
+    print "LeilFS servers on node " . PVE::INotify::nodename() . ":\n";
+    printf("  %-4s  %s\n", uc($_->[0]), $_->[1]) for $report->{lines}->@*;
+
+    return $report;
+}
+
+sub hint {
+    my ($report) = @_;
+    print "Run 'pve-leilfs servers --fix' to correct what it can.\n" if $report->{fixes}->@*;
+}
+
+if ($command eq 'servers') {
+    my $report = report_servers();
+    if (!$report->{lines}->@*) {
+        print "no servers of LeilFS run on this node\n";
+        exit(0);
+    }
+    if (!$fix) {
+        hint($report);
+        exit($report->{fixes}->@* || $report->{open} ? 1 : 0);
+    }
+
+    my $errors = [];
+    if ($report->{fixes}->@*) {
+        (my $lines, $errors) = PVE::Storage::Custom::LeilFSPlugin::Servers::fix($report);
+        print "$_\n" for @$lines;
+        print STDERR "$_\n" for @$errors;
+    } else {
+        print "nothing to change\n";
+    }
+    print "There are findings above that '--fix' cannot solve.\n" if $report->{open};
+    exit(@$errors || $report->{open} ? 1 : 0);
 }
 
 for my $storeid (@ARGV) {
@@ -73,8 +130,10 @@ if ($command eq 'remount') {
 my @storeids = @ARGV;
 @storeids = sort grep { ($ids->{$_}->{type} // '') eq $plugin->type() } keys %$ids if !@storeids;
 
+my $all = !@ARGV;
 if (!@storeids) {
     print "no storage of type '" . $plugin->type() . "' is configured\n";
+    hint(report_servers());
     exit(0);
 }
 
@@ -102,6 +161,8 @@ for my $storeid (@storeids) {
     }
 }
 
+hint(report_servers()) if $all;
+
 exit($failed);
 
 __END__
@@ -110,13 +171,15 @@ __END__
 
 =head1 NAME
 
-pve-leilfs - look at the LeilFS storages of a Proxmox VE node, and mount one again
+pve-leilfs - look after the LeilFS storages and servers of a Proxmox VE node
 
 =head1 SYNOPSIS
 
 B<pve-leilfs status> [I<storage> ...]
 
 B<pve-leilfs remount> I<storage>
+
+B<pve-leilfs servers> [B<--fix>]
 
 B<pve-leilfs help>
 
@@ -165,6 +228,9 @@ settings
 
 =back
 
+Without the name of a storage, it also reports the servers of LeilFS that run
+on this node, like B<pve-leilfs servers>.
+
 The findings are about this node. Run the command on every node to see a
 cluster. A storage that this node should have mounted and has not is a
 C<FAIL>.
@@ -187,12 +253,44 @@ with the new settings fails, the storage is not mounted on this node, and the
 command says so: correct the settings, and the node mounts it by itself.
 Try a change on one node before the others.
 
+B<pve-leilfs servers> is for nodes that also run servers of LeilFS: a master,
+a shadow master, a chunkserver. It finds them by their programs, whatever the
+names of their services are, and reports whether systemd stops them in the
+right order when the node shuts down: after the guests and the LeilFS
+storages, and before the disks of a chunkserver are unmounted. In the wrong
+order, guests lose writes, disks are busy and the shutdown takes minutes.
+
+With B<--fix>, it sets that order for the services that need it, in the file
+F</etc/systemd/system/E<lt>serviceE<gt>.d/pve-leilfs.conf>. It stops, starts
+or restarts none of them. To undo it, delete the files and run C<systemctl
+daemon-reload>.
+
+The setting also names the disks of the server, and the service does not start
+anymore if one of them is missing: a chunkserver must not write into the empty
+folder where a disk should be. A disk that fails while the server runs does not
+stop it. For a chunkserver, these are the disks in its list, see
+L<leil-hdd.cfg(5)>, and those that it uses. A disk of the list that is not
+mounted is reported. Run the command again after disks were added to the list
+or taken out of it. A service that runs several servers, for example a master
+and a chunkserver, gets one setting with the disks of all of them. While its
+chunkserver is down, the disks of the chunkserver stay in the setting.
+
+A server whose disks come over the network, with C<_netdev> in F</etc/fstab>, or
+whose service is ordered after F<remote-fs.target>, cannot be ordered this way:
+systemd would leave out one of the units. The command says so, writes nothing
+for this server, and removes its own file if there is one. The user guide shows
+the setting for this case.
+
+Servers that run in containers are reported, but not changed: set the order
+for the service that runs the containers, as the user guide describes.
+
 =head1 EXIT STATUS
 
 B<status>: 0 if no finding is a C<FAIL>, 1 if one is. B<remount>: 0 if the
-storage is mounted with its current settings, 1 if not. Both: 2 if the
-command was not called correctly, the plugin is not loaded or there is no
-storage configuration to read.
+storage is mounted with its current settings, 1 if not. B<servers>: 0 if
+nothing is wrong or left to be done, 1 if there is something, also something
+that B<--fix> cannot do. All: 2 if the command was not called correctly or not
+by root, the plugin is not loaded or there is no storage configuration to read.
 
 =head1 SEE ALSO
 

@@ -15,6 +15,7 @@ use warnings;
 use FindBin;
 use lib "$FindBin::Bin/../src";
 
+use Fcntl ();
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use IO::Socket::INET;
@@ -97,9 +98,17 @@ sub read_lines {
 # Logs its arguments, one call per line, and adds a FUSE mount on its last
 # argument to the mount table, after a moment in which a second caller could
 # find the path unmounted.
+# The help is a part of what version 5.13.0 prints.
+my $help = <<'EOF';
+if [ "$1" = --help ]; then
+    echo '    -o readahead=KB             set max readahead'
+    echo '    -o readcachemaxsizepercentage=P  specifies the maximum percentage of system memory for the read cache (default: 60%)'
+    exit 0
+fi
+EOF
 my $fake_leil_mount = <<"EOF";
 #!/bin/sh
-sleep 0.3
+${help}sleep 0.3
 echo "\$*" >> $mount_log
 for path in "\$@"; do :; done
 echo "leilfs#master:9421 \$path fuse rw,nosuid,nodev 0 0" >> $mounts_file
@@ -141,6 +150,9 @@ write_file($mounts_file, "/dev/sda1 / ext4 rw 0 0\n");
 }
 
 our $probe_result = sub { return 0 };
+
+# the option that limits the read cache of every mount, unless the storage has one
+my @limit = ('-o', 'readcachemaxsizepercentage=10');
 
 # Whether a master answers: undef asks the network, as the plugin does.
 our $master_answers = 1;
@@ -474,6 +486,7 @@ my @bad_paths = (
     # system directories
     '/etc', '/etc/pve', '/usr/local/leilfs', '/run/leilfs', '/root/leilfs', '/proc/x', '/dev/shm/x',
     '/mnt', '/mnt/pve', '/var', '/var/lib', '/var/lib/vz', '/tmp', '/home', '/srv',
+    '/var/lib/lxcfs', '/var/lib/lxcfs/proc',
 );
 ok(eval { $class->can('assert_valid_path')->($_); 1 }, "path '$_' is valid") for @good_paths;
 for my $path (@bad_paths) {
@@ -565,14 +578,15 @@ is_deeply(
         '-S', '/proxmox',
         '-o', 'big_writes',
         '-o', 'cache=1',
+        @limit,
         "$tmp/mnt/one",
     ],
     'leil-mount -H <master> -P <port> -S <subfolder> -o <option> <path>',
 );
 is_deeply(
     $class->can('mount_command')->({ path => '/mnt/pve/x' }),
-    ["$tmp/usr-bin/leil-mount", '-P', 9421, '/mnt/pve/x'],
-    'the port defaults to 9421, nothing else is passed unless set',
+    ["$tmp/usr-bin/leil-mount", '-P', 9421, @limit, '/mnt/pve/x'],
+    'the port defaults to 9421, and only the limit of the read cache is passed unless set',
 );
 for my $bad (
     { lfsmaster => 'a;b' }, { lfsport => '1;2' }, { lfssubfolder => '/a b' }, { lfsoptions => 'a;b' },
@@ -599,14 +613,47 @@ is_deeply(
         '-o', 'x=1',
         '-o', 'y',
         '-o', 'z=2',
+        @limit,
         '/mnt/pve/x',
     ],
     'settings of version 0.1: one "-o" per option, subfolder with a leading "/"',
 );
 for my $folder (sort keys %folders) {
     my $cmd = $class->can('mount_command')->({ path => '/mnt/pve/x', lfssubfolder => $folder });
-    is_deeply($cmd, ["$tmp/usr-bin/leil-mount", '-P', 9421, '-S', $folders{$folder}, '/mnt/pve/x'],
+    is_deeply($cmd, ["$tmp/usr-bin/leil-mount", '-P', 9421, '-S', $folders{$folder}, @limit, '/mnt/pve/x'],
         "-S for subfolder '$folder'");
+}
+
+# The limit of the read cache
+
+for my $own ('readcachemaxsizepercentage=30', 'ro,ReadCacheMaxSizePercentage=30') {
+    my $cmd = $class->can('mount_command')->({ path => '/mnt/pve/x', lfsoptions => $own });
+    is(scalar(grep { m/^readcachemaxsizepercentage/i } @$cmd), 1, "'$own': there is no second limit");
+    is((grep { m/^readcachemaxsizepercentage/i } @$cmd)[0] =~ s/.*=//r, 30, '... and it is the one of the storage');
+}
+{
+    my $limited = ($class->can('mount_arguments')->({ path => '/mnt/pve/x' }))[1];
+    my $own = ($class->can('mount_arguments')->({ path => '/mnt/pve/x', lfsoptions => 'readcachemaxsizepercentage=30' }))[1];
+    isnt($own, $limited, 'the limit is a part of the checksum of the arguments');
+
+    # an old client: the option is not in its help, or it has no help
+    for my $old ("#!/bin/sh\necho '    -o readcachesize=N'\n", "#!/bin/sh\nexit 1\n") {
+        write_file("$tmp/usr-bin/leil-mount", $old, 0755);
+        my $cmd;
+        my $warning = warnings_of(sub { $cmd = $class->can('mount_command')->({ path => '/mnt/pve/x' }) });
+        is_deeply($cmd, ["$tmp/usr-bin/leil-mount", '-P', 9421, '/mnt/pve/x'], 'a client that does not know the option does not get it');
+        like($warning, qr/^\Q$tmp\E\/usr-bin\/leil-mount does not know the option 'readcachemaxsizepercentage=10'\. Its read cache can take most of the memory/, '... and that is said');
+    }
+    install_leil_mount('usr-bin');
+}
+
+# The question to the mount, with the file system itself. One that does not
+# answer needs a real mount: see t/proxmox/scenarios.
+{
+    my $probe = $class->can('probe_mount');
+    is($probe->($tmp), 0, 'a directory answers');
+    is($probe->("$tmp/no-such-directory"), POSIX::ENOENT(), 'one that does not exist answers with an error');
+    is(waitpid(-1, POSIX::WNOHANG()), -1, 'no child is left behind');
 }
 
 {
@@ -620,7 +667,8 @@ for my $folder (sort keys %folders) {
             '--unit=pve-leilfs-mnt-pve-leil\x2dfs.scope',
             "--description=LeilFS mount of Proxmox VE storage 'one' on /mnt/pve/leil-fs",
             '--property=After=network-online.target remote-fs-pre.target',
-            '--property=Before=pve-guests.service pve-ha-lrm.service',
+            '--property=Before=pve-guests.service pve-ha-lrm.service proxmox-backup.service'
+                . ' proxmox-backup-proxy.service',
             '--',
         ],
         'with systemd, leil-mount runs in a scope of its own',
@@ -635,7 +683,7 @@ ok(!$class->status('one', $scfg, {}), 'not active before it is mounted');
 ok(eval { $class->activate_storage('one', $scfg, {}); 1 }, 'activation') or diag($@);
 is_deeply(
     [read_lines($mount_log)],
-    ["-H leil-master.example.com -P 9500 -S /proxmox -o big_writes -o cache=1 $tmp/mnt/one"],
+    ["-H leil-master.example.com -P 9500 -S /proxmox -o big_writes -o cache=1 @limit $tmp/mnt/one"],
     'leil-mount was run once, with the arguments of the storage',
 );
 ok(-d "$tmp/mnt/one/$_", "content directory $_ exists") for qw(images template/iso dump);
@@ -668,14 +716,14 @@ for my $pid (@pids) {
 is($failed, 0, 'five activations at the same time all succeed');
 is_deeply(
     [read_lines($mount_log)],
-    ["-H leil-master.example.com -P 9421 $tmp/mnt/two"],
+    ["-H leil-master.example.com -P 9421 @limit $tmp/mnt/two"],
     '... and leil-mount ran once',
 );
 is(scalar(grep { m{ \Q$tmp\E/mnt/two } } read_lines($mounts_file)), 1, '... for one mount');
 
 # leil-mount fails, or does not mount
 
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho 'can not connect to master' >&2\nexit 1\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}echo 'can not connect to master' >&2\nexit 1\n", 0755);
 my $scfg3 = { $scfg2->%*, path => "$tmp/mnt/three" };
 ok(!eval { $class->activate_storage('three', $scfg3, {}); 1 }, 'activation fails if leil-mount fails');
 like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: can not connect to master$/,
@@ -708,7 +756,7 @@ unlike($@, qr/Secret/, '... which is masked too');
 
 # leil-mount does not finish in time: Proxmox VE names the whole command in
 # its error for that, the plugin does not
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexec sleep 30\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}exec sleep 30\n", 0755);
 {
     no warnings 'once';
     local $PVE::Storage::Custom::LeilFSPlugin::MOUNT_TIMEOUT = 1;
@@ -734,7 +782,7 @@ like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount fail
 unlike($@, qr/Secret|sfspassword|command '/, '... without the command and its password');
 
 # leil-mount repeats its options in what it prints
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho \"bad option: \$*\" >&2\necho 'usage: leil-mount ...' >&2\nexit 1\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}echo \"bad option: \$*\" >&2\necho 'usage: leil-mount ...' >&2\nexit 1\n", 0755);
 ok(
     !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
     'activation fails if leil-mount complains about its options',
@@ -742,7 +790,7 @@ ok(
 like($@, qr/ - bad option: .* -o sfspassword=\*\*\* -o ro /, 'the error has what leil-mount printed');
 unlike($@, qr/Secret/, '... with the password masked');
 
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexit 0\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}exit 0\n", 0755);
 {
     no warnings 'once';
     local $PVE::Storage::Custom::LeilFSPlugin::MOUNT_WAIT = 1;
@@ -857,7 +905,7 @@ EOF
     my $scfg5 = { $scfg2->%*, path => $path };
     my $unit = $class->can('scope_unit_name')->($path);
     my $show = "show --property=ActiveState --value $unit";
-    my $mount_line = "-H leil-master.example.com -P 9421 $path";
+    my $mount_line = "-H leil-master.example.com -P 9421 @limit $path";
 
     unlink($mount_log);
     ok(eval { $class->activate_storage('five', $scfg5, {}); 1 }, 'activation with systemd') or diag($@);
@@ -868,7 +916,8 @@ EOF
             "--quiet --collect --scope --unit=$unit"
                 . " --description=LeilFS mount of Proxmox VE storage 'five' on $path"
                 . " --property=After=network-online.target remote-fs-pre.target"
-                . " --property=Before=pve-guests.service pve-ha-lrm.service"
+                . " --property=Before=pve-guests.service pve-ha-lrm.service proxmox-backup.service"
+                . " proxmox-backup-proxy.service"
                 . " -- $tmp/usr-bin/leil-mount $mount_line",
         ],
         'leil-mount was started through systemd-run, in a scope named after the mount point',
@@ -1162,12 +1211,12 @@ ok(!eval { $class->can('credentials_file')->('../x'); 1 }, '... and only for the
 
 is_deeply(
     $class->can('mount_command')->($secret, 'secret'),
-    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', $pw_file, "$tmp/mnt/secret"],
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', $pw_file, @limit, "$tmp/mnt/secret"],
     'leil-mount gets the file with -c, not the password',
 );
 is_deeply(
     $class->can('mount_command')->($secret),
-    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, "$tmp/mnt/secret"],
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, @limit, "$tmp/mnt/secret"],
     'without the ID of a storage there is no password',
 );
 my $mount_arguments = $class->can('mount_arguments');
@@ -1215,7 +1264,7 @@ $class->on_add_hook('secret', $secret, password => 'Secret.1');
 $storage_cfg = "leilfs: secret\n\tpath $tmp/mnt/secret\n";
 unlink($mount_log);
 ok(eval { $class->activate_storage('secret', $secret, {}); 1 }, 'activation with a password') or diag($@);
-is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file $tmp/mnt/secret"],
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file @limit $tmp/mnt/secret"],
     'mounts with the password file');
 warnings_of(sub { $class->on_delete_hook('secret', $secret) });
 ok(!-e $pw_file, 'removal of the storage removes its password');
@@ -1253,7 +1302,7 @@ for my $options ('sfsdonotrememberpassword', 'ro,SfsDoNotRememberPassword') {
 $class->on_update_hook('pwopt', {}, password => 'Secret.1');
 is_deeply(
     $class->can('mount_command')->(settings_of('pwopt', lfsoptions => 'sfsdonotrememberpassword'), 'pwopt'),
-    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', "$tmp/priv/storage/pwopt.pw", '-o', 'sfsdonotrememberpassword', "$tmp/mnt/pwopt"],
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', "$tmp/priv/storage/pwopt.pw", '-o', 'sfsdonotrememberpassword', @limit, "$tmp/mnt/pwopt"],
     'it goes together with the setting password',
 );
 $class->on_update_hook('pwopt', {}, password => undef);
@@ -1266,6 +1315,23 @@ is($class->can('assert_valid_options')->('sfsdonotrememberpassword=1') ? 1 : 0, 
 ok(eval { $class->on_update_hook('pwopt', { lfsoptions => 'ro' }, password => 'Secret.1'); 1 },
     'password and the other options in one change are accepted') or diag($@);
 ok(eval { $mount_arguments->(settings_of('pwopt', lfsoptions => 'ro'), 'pwopt'); 1 }, '... and can be mounted') or diag($@);
+$class->on_update_hook('pwopt', {}, password => undef);
+my $old_password = settings_of('pwopt', lfsoptions => 'sfspassword=Secret.1,ro');
+my $change = sub {
+    my ($update, $delete, $sensitive, $scfg) = @_;
+    return eval { $class->on_update_hook_full('pwopt', $scfg // $old_password, $update, $delete, $sensitive); 1 };
+};
+ok(!$change->({}, undef, { password => 'Secret.1' }), 'only the password, with the option still there, is refused');
+like($@, qr/^the storage has 'sfspassword' among its mount options, and with a password in both places it cannot be mounted\. Move it in one step: 'pvesm set pwopt --password --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others$/,
+    '... with the whole command');
+unlike($@, qr/Secret/, '... and without the password');
+ok(!-e "$tmp/priv/storage/pwopt.pw", '... and nothing is stored');
+ok(!$change->({ lfsport => 9500 }, ['lfsquota'], { password => 'Secret.1' }), '... also together with other settings');
+ok($change->({ lfsoptions => 'ro' }, undef, { password => 'Secret.1' }), 'with the other options, it is accepted') or diag($@);
+ok($change->({}, undef, { password => undef }), 'the password can be taken out while the option is there') or diag($@);
+ok($change->({}, ['lfsoptions'], { password => 'Secret.1' }), 'and it is accepted without any options') or diag($@);
+ok($change->({}, undef, { password => 'Secret.2' }, settings_of('pwopt', lfsoptions => 'ro')), 'a new password for a storage without the option') or diag($@);
+ok($change->({ content => { images => 1 } }, undef, {}), 'other settings can be changed while the option is there') or diag($@);
 $class->on_update_hook('pwopt', {}, password => undef);
 ok(eval { $class->can('assert_valid_options')->('sfspassword=Secret.1,ro'); 1 },
     'and a storage that has one from an earlier version can still be mounted');
@@ -1472,6 +1538,12 @@ $class->deactivate_storage('quota', $quota, {});
 
 # A storage that is mounted with other settings than it has now
 
+# the lines of 'pve-leilfs status' for a storage
+my $report = sub {
+    my ($storeid, $scfg) = @_;
+    return [map { "$_->[0]: $_->[1]" } $class->diagnose($storeid, $scfg)->@*];
+};
+
 my $changed = settings_of('changed', lfsoptions => 'big_writes');
 my $changed_cfg = sub {
     return "leilfs: changed\n\tpath $tmp/mnt/changed\n\tlfsmaster leil-master.example.com\n";
@@ -1481,6 +1553,18 @@ unlink($mount_log, $umount_log);
 $class->activate_storage('changed', $changed, {});
 my @record = read_lines("$tmp/state/changed");
 is($record[0], "$tmp/mnt/changed", 'the record of a mount has the mount point');
+{
+    my $umask = umask(0);
+    $class->deactivate_storage('changed', $changed, {});
+    rename("$tmp/state", "$tmp/state-before");
+    $class->activate_storage('changed', $changed, {});
+    is_deeply([map { sprintf('%04o', (stat($_))[2] & 07777) } "$tmp/state", "$tmp/state/changed"], ['0755', '0644'], 'only root can write the records, whatever the umask is');
+    umask($umask);
+    unlink($mount_log, $umount_log);
+    $class->deactivate_storage('changed', $changed, {});
+    $class->activate_storage('changed', $changed, {});
+    unlink($umount_log);
+}
 is($record[1], ($mount_arguments->($changed, 'changed'))[1], '... and the checksum of the arguments');
 
 $warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) for 1 .. 3 });
@@ -1509,7 +1593,7 @@ my $remount = sub { return $class->remount('changed', $_[0] // $changed) };
 unlink($mount_log, $umount_log);
 is(eval { $remount->() }, 1, 'remount of a storage that nothing uses') or diag($@);
 is_deeply([read_lines($umount_log)], ["$tmp/mnt/changed"], 'unmounts, with a plain umount');
-is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9500 -o big_writes -o cacheexpirationtime=0 $tmp/mnt/changed"],
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9500 -o big_writes -o cacheexpirationtime=0 @limit $tmp/mnt/changed"],
     'and mounts with the new settings');
 is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'which are recorded');
 $warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
@@ -1579,7 +1663,7 @@ is($@, "storage 'changed' is not for node '$node'\n", '... with the reason');
 ok(!-e $umount_log && !-e $mount_log, 'none of these touched the mount');
 
 # the new settings do not work: say that the storage is not mounted now
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho 'access denied' >&2\nexit 1\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}echo 'access denied' >&2\nexit 1\n", 0755);
 ok(!eval { $remount->(); 1 }, 'remount with settings that leil-mount does not accept');
 is($@, "unable to mount storage 'changed' on '$tmp/mnt/changed': leil-mount failed: access denied\nStorage 'changed' is NOT mounted on node '$node' now. Correct its settings: the node then mounts it by itself.\n",
     'says why, and that the storage is not mounted now');
@@ -1606,13 +1690,81 @@ like($warning, qr/the mount option 'nonempty' is not allowed .* - the storage st
     'settings that are not accepted are reported');
 ok(!-e $umount_log, '... and the mount stays');
 
-# a mount of version 0.2: its record has the mount point only
-write_file("$tmp/state/changed", "$tmp/mnt/changed\n");
-$warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
-is_deeply([$warning, -e $umount_log ? 1 : 0], ['', 0], 'a mount without a record of its settings is left alone');
-is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'and gets the current settings as its record');
+# a mount of an earlier version has no limit for its read cache: the record of
+# version 0.2 has the mount point only, the one of 0.3 a checksum without a limit
+for my $version ('0.2', '0.3', 'unknown') {
+    my $id = 'old' . ($version =~ tr/.//dr);
+    my $old = settings_of($id, lfsoptions => 'big_writes');
+    $class->activate_storage($id, $old, {});
+    my $checksum = Digest::SHA::sha1_hex(join("\0", ($mount_arguments->($old, $id))[0]->@*, ''));
+    unlink("$tmp/state/$id", $mount_log, $umount_log);
+    write_file("$tmp/state/$id", "$old->{path}\n") if $version eq '0.2';
+    write_file("$tmp/state/$id", "$old->{path}\n$checksum\n\n") if $version eq '0.3';
+
+    my $no_limit = qr/^warn: it was mounted without the limit for its read cache, by an earlier version of this plugin or by hand\. It can take most of the memory of this node until it is mounted again: 'pve-leilfs remount $id', when no guest on this node uses it$/m;
+    like(join("\n", $report->($id, $old)->@*), $no_limit, "mount of version $version: the report says that the limit is missing");
+
+    # another process holds the lock: it can be mounting the storage right now
+    if ($version ne '0.3') {
+        open(my $lock, '>>', "$tmp/lock/pve-leilfs-" . Digest::SHA::sha1_hex($old->{path}) . '.lock') or die $!;
+        flock($lock, Fcntl::LOCK_EX()) or die $!;
+        $warning = warnings_of(sub { $class->activate_storage($id, $old, {}) });
+        my $recorded = (read_lines("$tmp/state/$id"))[1];
+        is_deeply([$warning, $recorded], ['', undef], '... nothing is said or recorded while another process mounts');
+        close($lock);
+    }
+
+    $warning = warnings_of(sub { $class->activate_storage($id, $old, {}) for 1 .. 3 });
+    is($warning, "storage '$id': it was mounted on node '$node' without the limit for its read cache, by an earlier version of this plugin or by hand. It can take most of the memory of the node until the storage is mounted again: run 'pve-leilfs remount $id' on this node when no guest on it uses the storage, or reboot the node\n",
+        '... the log says it, too, once');
+    ok(!-e $umount_log && !-e $mount_log, '... and the mount is left alone');
+    my $lines = join("\n", $report->($id, $old)->@*);
+    like($lines, $no_limit, '... the report still says it after that');
+    unlike($lines, qr/with the current settings/, '... and not that all is well');
+
+    $class->remount($id, $old);
+    $lines = join("\n", $report->($id, $old)->@*);
+    like($lines, qr/^ok: it is mounted with the current settings$/m, '... until the storage is mounted again');
+    unlike($lines, qr/without the limit/, '... which ends the warning');
+    $class->deactivate_storage($id, $old, {});
+}
+# with a limit among its own options, nothing is missing
+my $own_limit = { $changed->%*, lfsoptions => 'readcachemaxsizepercentage=5' };
+$class->remount('changed', $own_limit);
+my $checksum_own = Digest::SHA::sha1_hex(join("\0", ($mount_arguments->($own_limit, 'changed'))[0]->@*, ''));
+for my $record ("$tmp/mnt/changed\n", "$tmp/mnt/changed\n$checksum_own\n\n") {
+    write_file("$tmp/state/changed", $record);
+    $warning = warnings_of(sub { $class->activate_storage('changed', $own_limit, {}) for 1 .. 2 });
+    is($warning, '', 'an earlier mount with a limit of its own is not reported');
+}
+# other settings that changed are still what the message says
+write_file("$tmp/state/changed", "$tmp/mnt/changed\n" . ('0' x 40) . "\n\n");
+like(join("\n", $report->('changed', $changed)->@*), qr/^warn: it is mounted with earlier settings/m, 'a mount with other settings is reported as such');
 $class->deactivate_storage('changed', $changed, {});
 $storage_cfg = '';
+
+# Folders for the content in a mount point where nothing is mounted: a process that
+# found the storage mounted makes them there if it is unmounted at that moment.
+# leil-mount does not mount over them.
+{
+    my $strict = $fake_leil_mount =~ s{^(#!\S+\n)}{$1for path in "\$@"; do :; done; [ "\$1" = --help ] || [ -z "\$(ls -A "\$path")" ] || { echo "mountpoint \$path is not empty" >&2; exit 1; }\n}r;
+    write_file("$tmp/usr-bin/leil-mount", $strict, 0755);
+    my $scfg = settings_of('left', content => { images => 1, iso => 1, vztmpl => 1, backup => 1 }, 'content-dirs' => { backup => 'my/backups' });
+    my $dir = "$tmp/mnt/left";
+    make_path(map { "$dir/$_" } qw(images template/iso template/cache my/backups));
+    ok(eval { $class->activate_storage('left', $scfg, {}); 1 }, 'empty folders for the content do not stop a mount') or diag($@);
+    $class->deactivate_storage('left', $scfg, {});
+    File::Path::remove_tree($dir);
+
+    make_path("$dir/images/100", "$dir/template/iso", "$dir/other", "$dir/dump");
+    write_file("$dir/images/100/vm-100-disk-0.raw", 'data');
+    ok(!eval { $class->activate_storage('left', $scfg, {}); 1 }, 'a folder with something in it does');
+    like($@, qr/is not empty/, '... with the message of leil-mount');
+    is_deeply([read_lines("$dir/images/100/vm-100-disk-0.raw")], ['data'], '... and nothing in it is touched');
+    ok(-d "$dir/other" && -d "$dir/dump", '... nor a folder that is not one of this storage');
+    File::Path::remove_tree($dir);
+    install_leil_mount('usr-bin');
+}
 
 # A mount whose process is gone
 
@@ -1631,8 +1783,9 @@ for my $answer (undef, 0, POSIX::EIO()) {
     unlink($mount_log, $umount_log);
     local $probe_result = sub { push @probed, $_[0]; return $answer };
     ok(!eval { $class->activate_storage('dead', $dead, {}); 1 }, 'a mount that does not answer is not active');
-    like($@, qr/^unable to activate storage 'dead' - directory '\Q$dead_dir\E' does not exist or is unreachable$/,
-        '... with the error of Proxmox VE');
+    my $reason = defined($answer) ? "directory '$dead_dir' does not exist or is unreachable"
+        : "the mount on '$dead_dir' does not answer"; # Proxmox VE is not asked: that could block
+    is($@, "unable to activate storage 'dead' - $reason\n", '... with the reason');
     ok(!-e $umount_log && !-e $mount_log, '... and is left alone: ' . (defined($answer) ? "error $answer" : 'no answer'));
 }
 ok(scalar(@probed), 'the mount was asked');
@@ -1941,10 +2094,6 @@ leil_calls();
 
 # The report of pve-leilfs status
 
-my $report = sub {
-    my ($storeid, $scfg) = @_;
-    return [map { "$_->[0]: $_->[1]" } $class->diagnose($storeid, $scfg)->@*];
-};
 my $diag = settings_of('diag', lfsgoal => '2', lfsquota => 1);
 unlink("$tmp/quota-output");
 is_deeply(
@@ -2001,12 +2150,20 @@ leil_calls();
             'fail: the master leil-master.example.com does not answer on port 9421',
             "ok: mounted on $tmp/mnt/diag",
             'fail: the process of the mount is gone ("Transport endpoint is not connected")',
-            'warn: goal or trash time are not set by this node yet',
+            'info: goal, trash time and quota cannot be checked',
         ],
         'report for a storage with everything wrong',
     ) or diag(explain($broken));
     install_leil('usr-bin');
     $master_answers = 1;
+
+    my $no_option = qr/^warn: it does not know the option 'readcachemaxsizepercentage=10'\. Its read cache can take most of the memory of this node\. Install a current LeilFS client, then run 'pve-leilfs remount diag' when no guest on this node uses the storage$/m;
+    unlike(join("\n", $report->('diag', $diag)->@*), qr/does not know/, 'a client that knows the limit is not reported');
+    write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho '    -o readcachesize=N'\n", 0755);
+    like(join("\n", $report->('diag', $diag)->@*), $no_option, 'an old client that does not is');
+    unlike(join("\n", $report->('diag', { $diag->%*, lfsoptions => 'readcachemaxsizepercentage=5' })->@*), qr/^warn: it does not know/m,
+        '... but not for a storage with a limit of its own');
+    install_leil_mount('usr-bin');
 
     local $probe_result = sub { return undef };
     like(join("\n", $report->('diag', $diag)->@*), qr/^fail: the mount does not answer within 2 seconds$/m, 'a mount that does not answer');
@@ -2018,6 +2175,17 @@ leil_calls();
         qr/^info: the storage is not for node '\Q$node\E', so it does not get mounted here$/m, 'a storage for other nodes');
 }
 is_deeply([grep { !m/^repquota / } leil_calls()->@*], [], 'the report changes nothing on the storage');
+$class->on_update_hook('diag', {}, password => undef);
+
+# the password among the mount options, of an earlier version
+my $in_options = { $diag->%*, lfsoptions => 'sfspassword=Secret.1,ro' };
+my ($hint) = grep { m/password/ } $report->('diag', $in_options)->@*;
+is($hint, "warn: the password of the master is among its mount options, where every user of a node can read it. Move it in one step: 'pvesm set diag --password --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others",
+    'the report has the whole command that moves the password');
+$class->on_update_hook('diag', {}, password => 'Secret.1');
+my @hints = grep { m/password/ } $report->('diag', $in_options)->@*;
+is_deeply(\@hints, ["fail: the storage has a password, and 'sfspassword' among its mount options, so it cannot be mounted again. Take the option out: 'pvesm set diag --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others"],
+    'and with a password in both places, it says that the next mount fails, and how to correct that');
 $class->on_update_hook('diag', {}, password => undef);
 $class->deactivate_storage('diag', $diag, {});
 
@@ -2060,6 +2228,10 @@ require PVE::Network;
 \$PVE::Storage::Custom::LeilFSPlugin::STATE_DIR = '$tmp/state';
 \$PVE::Storage::Custom::LeilFSPlugin::LOCK_DIR = '$tmp/lock';
 \$PVE::Storage::Custom::LeilFSPlugin::UMOUNT = '$bin/umount';
+require PVE::Storage::Custom::LeilFSPlugin::Servers;
+\$PVE::Storage::Custom::LeilFSPlugin::Servers::EUID = -e '$tmp/not-root' ? 1000 : 0;
+\$PVE::Storage::Custom::LeilFSPlugin::Servers::PROC = '$tmp/no-proc';
+\$PVE::Storage::Custom::LeilFSPlugin::Servers::UNIT_DIR = '$tmp/no-units';
 *PVE::Cluster::check_cfs_is_mounted = sub { return !-e '$tmp/no-cfs' };
 \$PVE::Storage::Custom::LeilFSPlugin::CRED_DIR = '$tmp/priv/storage';
 \$PVE::Storage::Custom::LeilFSPlugin::SYSTEMD_RUNTIME_DIR = '$tmp/no-systemd';
@@ -2127,7 +2299,7 @@ EOF
 
     ($status, $output) = $run->('status', 'a;b');
     is_deeply([$status, $output], [2, "'a;b' is not the ID of a storage\n"], 'something that is not an ID is refused');
-    my $usage = "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs remount <storage>\n       pve-leilfs help\n";
+    my $usage = "usage: pve-leilfs status [<storage> ...]\n       pve-leilfs remount <storage>\n       pve-leilfs servers [--fix]\n       pve-leilfs help\n";
     ($status, $output) = $run->('unmount', 'cmd');
     is_deeply([$status, $output], [2, $usage], 'there is no other command');
     ($status, $output) = $run->();
@@ -2151,6 +2323,18 @@ EOF
     is_deeply([$status, $output], [2, $usage], 'remount needs a storage');
     ($status, $output) = $run->('remount', 'cmd', 'away');
     is_deeply([$status, $output], [2, $usage], '... and takes one only');
+    for my $args (['--fix', 'x'], ['cmd'], ['--Fix']) {
+        ($status, $output) = $run->('servers', @$args);
+        is_deeply([$status, $output], [2, $usage], "servers does not take '@$args'");
+    }
+    write_file("$tmp/not-root", '');
+    for my $args (['servers'], ['servers', '--fix'], ['status'], ['remount', 'cmd']) {
+        ($status, $output) = $run->(@$args);
+        is_deeply([$status, $output], [2, "pve-leilfs has to be run as root\n"], "not without root: @$args");
+    }
+    ($status, $output) = $run->('help');
+    is_deeply([$status, $output], [0, $usage], '... but the help is for everybody');
+    unlink("$tmp/not-root");
 
     write_file("$tmp/no-cfs", '');
     ($status, $output) = $run->('status');

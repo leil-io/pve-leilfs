@@ -1,3 +1,38 @@
+libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
+
+  * New command "pve-leilfs servers" for nodes that also run servers of
+    LeilFS: it reports whether systemd stops them after the guests and the
+    storages, and with --fix it sets that order. In the wrong order, a
+    shutdown takes minutes, guests lose writes and the disks of a
+    chunkserver are busy. "pve-leilfs status" reports the same. It checks
+    all disks in the list of a chunkserver, also those that are not mounted,
+    and does not change a server whose disks come over the network, for
+    which this order is not possible.
+  * "pve-leilfs" has to be run as root, and says so.
+  * Limit the read cache of leil-mount to 10 % of the memory of the node, if
+    the mount options have no other limit. Without one it can take 60 %, for
+    each storage. On a node that ran out of memory, the kernel ended
+    leil-mount, and all guests lost their disks. For a storage that is
+    mounted, this takes effect with its next mount. Until then, the log and
+    "pve-leilfs status" say that it has no limit.
+  * Do not wait for a mount that does not answer. pvestatd, "pvesm status"
+    and "pve-leilfs status" could hang while the master was away and for up
+    to a minute after it was back, or for as long as it hung.
+  * Remove the empty folders for the content from the mount point before
+    mounting. If a storage was unmounted in the moment in which a Proxmox VE
+    service activated it, they were left there on the local disk, and the
+    storage stayed offline until somebody removed them.
+  * Refuse /var/lib/lxcfs as the mount point of a storage. The plugin took the
+    file system there for its own, and removing the storage unmounted it.
+  * "pve-leilfs status" says when the password of the master is among the
+    mount options. Setting the password is refused while the option is still
+    there: with both, no node could mount the storage again.
+  * Stop Proxmox Backup Server, if it runs on the node, before a LeilFS
+    storage is unmounted. It keeps files of its datastores open. For a
+    storage that is mounted, this takes effect with its next mount.
+
+ -- Leil Storage OÜ <support@leil.io>  Tue, 29 Dec 2026 18:00:00 +0200
+
 libpve-storage-custom-leilfs-perl (0.3.0) trixie; urgency=medium
 
   * New command "pve-leilfs remount <storage>": mount a storage again on a
