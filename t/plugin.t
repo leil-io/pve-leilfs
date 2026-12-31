@@ -15,6 +15,7 @@ use warnings;
 use FindBin;
 use lib "$FindBin::Bin/../src";
 
+use Fcntl ();
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use IO::Socket::INET;
@@ -1314,6 +1315,23 @@ ok(eval { $class->on_update_hook('pwopt', { lfsoptions => 'ro' }, password => 'S
     'password and the other options in one change are accepted') or diag($@);
 ok(eval { $mount_arguments->(settings_of('pwopt', lfsoptions => 'ro'), 'pwopt'); 1 }, '... and can be mounted') or diag($@);
 $class->on_update_hook('pwopt', {}, password => undef);
+my $old_password = settings_of('pwopt', lfsoptions => 'sfspassword=Secret.1,ro');
+my $change = sub {
+    my ($update, $delete, $sensitive, $scfg) = @_;
+    return eval { $class->on_update_hook_full('pwopt', $scfg // $old_password, $update, $delete, $sensitive); 1 };
+};
+ok(!$change->({}, undef, { password => 'Secret.1' }), 'only the password, with the option still there, is refused');
+like($@, qr/^the storage has 'sfspassword' among its mount options, and with a password in both places it cannot be mounted\. Move it in one step: 'pvesm set pwopt --password --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others$/,
+    '... with the whole command');
+unlike($@, qr/Secret/, '... and without the password');
+ok(!-e "$tmp/priv/storage/pwopt.pw", '... and nothing is stored');
+ok(!$change->({ lfsport => 9500 }, ['lfsquota'], { password => 'Secret.1' }), '... also together with other settings');
+ok($change->({ lfsoptions => 'ro' }, undef, { password => 'Secret.1' }), 'with the other options, it is accepted') or diag($@);
+ok($change->({}, undef, { password => undef }), 'the password can be taken out while the option is there') or diag($@);
+ok($change->({}, ['lfsoptions'], { password => 'Secret.1' }), 'and it is accepted without any options') or diag($@);
+ok($change->({}, undef, { password => 'Secret.2' }, settings_of('pwopt', lfsoptions => 'ro')), 'a new password for a storage without the option') or diag($@);
+ok($change->({ content => { images => 1 } }, undef, {}), 'other settings can be changed while the option is there') or diag($@);
+$class->on_update_hook('pwopt', {}, password => undef);
 ok(eval { $class->can('assert_valid_options')->('sfspassword=Secret.1,ro'); 1 },
     'and a storage that has one from an earlier version can still be mounted');
 
@@ -1519,6 +1537,12 @@ $class->deactivate_storage('quota', $quota, {});
 
 # A storage that is mounted with other settings than it has now
 
+# the lines of 'pve-leilfs status' for a storage
+my $report = sub {
+    my ($storeid, $scfg) = @_;
+    return [map { "$_->[0]: $_->[1]" } $class->diagnose($storeid, $scfg)->@*];
+};
+
 my $changed = settings_of('changed', lfsoptions => 'big_writes');
 my $changed_cfg = sub {
     return "leilfs: changed\n\tpath $tmp/mnt/changed\n\tlfsmaster leil-master.example.com\n";
@@ -1653,11 +1677,56 @@ like($warning, qr/the mount option 'nonempty' is not allowed .* - the storage st
     'settings that are not accepted are reported');
 ok(!-e $umount_log, '... and the mount stays');
 
-# a mount of version 0.2: its record has the mount point only
-write_file("$tmp/state/changed", "$tmp/mnt/changed\n");
-$warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
-is_deeply([$warning, -e $umount_log ? 1 : 0], ['', 0], 'a mount without a record of its settings is left alone');
-is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'and gets the current settings as its record');
+# a mount of an earlier version has no limit for its read cache: the record of
+# version 0.2 has the mount point only, the one of 0.3 a checksum without a limit
+for my $version ('0.2', '0.3', 'unknown') {
+    my $id = 'old' . ($version =~ tr/.//dr);
+    my $old = settings_of($id, lfsoptions => 'big_writes');
+    $class->activate_storage($id, $old, {});
+    my $checksum = Digest::SHA::sha1_hex(join("\0", ($mount_arguments->($old, $id))[0]->@*, ''));
+    unlink("$tmp/state/$id", $mount_log, $umount_log);
+    write_file("$tmp/state/$id", "$old->{path}\n") if $version eq '0.2';
+    write_file("$tmp/state/$id", "$old->{path}\n$checksum\n\n") if $version eq '0.3';
+
+    my $no_limit = qr/^warn: it was mounted without the limit for its read cache, by an earlier version of this plugin or by hand\. It can take most of the memory of this node until it is mounted again: 'pve-leilfs remount $id', when no guest on this node uses it$/m;
+    like(join("\n", $report->($id, $old)->@*), $no_limit, "mount of version $version: the report says that the limit is missing");
+
+    # another process holds the lock: it can be mounting the storage right now
+    if ($version ne '0.3') {
+        open(my $lock, '>>', "$tmp/lock/pve-leilfs-" . Digest::SHA::sha1_hex($old->{path}) . '.lock') or die $!;
+        flock($lock, Fcntl::LOCK_EX()) or die $!;
+        $warning = warnings_of(sub { $class->activate_storage($id, $old, {}) });
+        my $recorded = (read_lines("$tmp/state/$id"))[1];
+        is_deeply([$warning, $recorded], ['', undef], '... nothing is said or recorded while another process mounts');
+        close($lock);
+    }
+
+    $warning = warnings_of(sub { $class->activate_storage($id, $old, {}) for 1 .. 3 });
+    is($warning, "storage '$id': it was mounted on node '$node' without the limit for its read cache, by an earlier version of this plugin or by hand. It can take most of the memory of the node until the storage is mounted again: run 'pve-leilfs remount $id' on this node when no guest on it uses the storage, or reboot the node\n",
+        '... the log says it, too, once');
+    ok(!-e $umount_log && !-e $mount_log, '... and the mount is left alone');
+    my $lines = join("\n", $report->($id, $old)->@*);
+    like($lines, $no_limit, '... the report still says it after that');
+    unlike($lines, qr/with the current settings/, '... and not that all is well');
+
+    $class->remount($id, $old);
+    $lines = join("\n", $report->($id, $old)->@*);
+    like($lines, qr/^ok: it is mounted with the current settings$/m, '... until the storage is mounted again');
+    unlike($lines, qr/without the limit/, '... which ends the warning');
+    $class->deactivate_storage($id, $old, {});
+}
+# with a limit among its own options, nothing is missing
+my $own_limit = { $changed->%*, lfsoptions => 'readcachemaxsizepercentage=5' };
+$class->remount('changed', $own_limit);
+my $checksum_own = Digest::SHA::sha1_hex(join("\0", ($mount_arguments->($own_limit, 'changed'))[0]->@*, ''));
+for my $record ("$tmp/mnt/changed\n", "$tmp/mnt/changed\n$checksum_own\n\n") {
+    write_file("$tmp/state/changed", $record);
+    $warning = warnings_of(sub { $class->activate_storage('changed', $own_limit, {}) for 1 .. 2 });
+    is($warning, '', 'an earlier mount with a limit of its own is not reported');
+}
+# other settings that changed are still what the message says
+write_file("$tmp/state/changed", "$tmp/mnt/changed\n" . ('0' x 40) . "\n\n");
+like(join("\n", $report->('changed', $changed)->@*), qr/^warn: it is mounted with earlier settings/m, 'a mount with other settings is reported as such');
 $class->deactivate_storage('changed', $changed, {});
 $storage_cfg = '';
 
@@ -1989,10 +2058,6 @@ leil_calls();
 
 # The report of pve-leilfs status
 
-my $report = sub {
-    my ($storeid, $scfg) = @_;
-    return [map { "$_->[0]: $_->[1]" } $class->diagnose($storeid, $scfg)->@*];
-};
 my $diag = settings_of('diag', lfsgoal => '2', lfsquota => 1);
 unlink("$tmp/quota-output");
 is_deeply(
@@ -2066,6 +2131,17 @@ leil_calls();
         qr/^info: the storage is not for node '\Q$node\E', so it does not get mounted here$/m, 'a storage for other nodes');
 }
 is_deeply([grep { !m/^repquota / } leil_calls()->@*], [], 'the report changes nothing on the storage');
+$class->on_update_hook('diag', {}, password => undef);
+
+# the password among the mount options, of an earlier version
+my $in_options = { $diag->%*, lfsoptions => 'sfspassword=Secret.1,ro' };
+my ($hint) = grep { m/password/ } $report->('diag', $in_options)->@*;
+is($hint, "warn: the password of the master is among its mount options, where every user of a node can read it. Move it in one step: 'pvesm set diag --password --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others",
+    'the report has the whole command that moves the password');
+$class->on_update_hook('diag', {}, password => 'Secret.1');
+my @hints = grep { m/password/ } $report->('diag', $in_options)->@*;
+is_deeply(\@hints, ["fail: the storage has a password, and 'sfspassword' among its mount options, so it cannot be mounted again. Take the option out: 'pvesm set diag --lfsoptions <the other options>', or '--delete lfsoptions' if there are no others"],
+    'and with a password in both places, it says that the next mount fails, and how to correct that');
 $class->on_update_hook('diag', {}, password => undef);
 $class->deactivate_storage('diag', $diag, {});
 

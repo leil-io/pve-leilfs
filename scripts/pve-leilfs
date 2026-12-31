@@ -272,7 +272,8 @@ stop it. For a chunkserver, these are the disks in its list, see
 L<leil-hdd.cfg(5)>, and those that it uses. A disk of the list that is not
 mounted is reported. Run the command again after disks were added to the list
 or taken out of it. A service that runs several servers, for example a master
-and a chunkserver, gets one setting with the disks of all of them.
+and a chunkserver, gets one setting with the disks of all of them. While its
+chunkserver is down, the disks of the chunkserver stay in the setting.
 
 A server whose disks come over the network, with C<_netdev> in F</etc/fstab>, or
 whose service is ordered after F<remote-fs.target>, cannot be ordered this way:

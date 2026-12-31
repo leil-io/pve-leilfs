@@ -54,6 +54,10 @@ mounted. What changes for a storage that exists:
 - A node warns once when a storage is mounted with other settings than it
   has now, and `pve-leilfs remount <ID>` mounts it again with the current
   ones. Nothing is unmounted by itself for that, as in 0.2.0.
+- A storage that is mounted has no [limit of its read
+  cache](#limit-of-the-read-cache) yet. The log says so once, and `pve-leilfs
+  status` until it is mounted again: `pve-leilfs remount <ID>` on each node
+  when no guest on it uses the storage, or a reboot.
 - A password among the mount options (`sfspassword`, `sfsmd5pass`) is no
   longer accepted when a storage is added or changed: use the new setting
   `password`, see [Refused mount options](#refused-mount-options) for how to
@@ -170,6 +174,11 @@ mounts with `readcachemaxsizepercentage=10`, unless `lfsoptions` has this
 option with another value. `leil-mount` needs about 1 GB on top. A client that
 does not have the option gets none, and the log says so.
 
+The limit also replaces a value in `/etc/leil/leil-mount.cfg`, because options
+on the command line win over that file. To use another one, set it for the
+storage: `pvesm set <ID> --lfsoptions readcachemaxsizepercentage=5`, together
+with the other options that it has.
+
 ### Refused mount options
 
 These options are refused in `lfsoptions`, whatever their case (`nonempty`,
@@ -208,8 +217,8 @@ once in the log where the password belongs. Messages of the plugin show `***`
 for the value. A storage cannot have both. `sfsdonotrememberpassword` is a
 switch and not a password, and is accepted.
 
-To move a password, set it and take the option out in one step, so that the
-storage never has both:
+To move a password, set it and take the option out in one step. With both, no
+node could mount the storage again, so the password alone is refused:
 
     pvesm set leil1 --password --lfsoptions <the other options>
     pvesm set leil1 --password --delete lfsoptions     # if there are no others
@@ -550,10 +559,12 @@ time it writes the file.
 | `unable to mount storage '...' on '...': leil-mount did not finish within 20s` | `leil-mount` neither mounted nor gave up. Usually the master does not answer, or `leil-mount` stays in the foreground. |
 | `unable to mount storage '...': the password file '...' has unexpected contents` | The file with the password was changed by hand. Set the password again: `pvesm set <ID> --password`. |
 | `the storage has a password, and '...' among its mount options` | Remove `sfspassword` or `sfsmd5pass` from `lfsoptions`, or remove the password. |
+| `the storage has '...' among its mount options, and with a password in both places it cannot be mounted` | Only the password was set, and nothing was changed. Take the option out in the same step: `pvesm set <ID> --password --lfsoptions <the other options>`. |
 | `lfsoptions: the mount option '...' is not accepted for a storage that is added or changed` | The password of the master is among the mount options. Move it in one step: `pvesm set <ID> --password --lfsoptions <the other options>`. |
 | `the password of the master is among its mount options, where every user of a node can read it` | A warning for a storage from an earlier version. It works; move the password as above. |
 | `the LeilFS tool 'leil' is not installed on node '...'` | A setting of the storage needs the `leil` tool of the LeilFS client, the message says which. |
-| `its settings changed since it was mounted on node '...'` | Master, port, password or mount options were changed, or the storage was mounted before version 0.4, without the [limit of the read cache](#limit-of-the-read-cache). The mount keeps the earlier settings. `pve-leilfs remount <ID>` on that node, when no guest on it uses the storage, or a reboot. |
+| `its settings changed since it was mounted on node '...'` | Master, port, password or mount options were changed. The mount keeps the earlier settings. `pve-leilfs remount <ID>` on that node, when no guest on it uses the storage, or a reboot. |
+| `it was mounted on node '...' without the limit for its read cache` | The storage was mounted by a version before 0.4, or by hand. It works, but can take [too much memory](#limit-of-the-read-cache). `pve-leilfs remount <ID>` as above, or a reboot. |
 | `storage '...' is in use on node '...' and stays mounted as it is` | `pve-leilfs remount` on a node whose guests use the storage. Migrate or stop them first. |
 | `not touching the mount of storage '...': ...` | `pve-leilfs remount` found something wrong before it unmounted, the reason follows. |
 | `Storage '...' is NOT mounted on node '...' now` | `pve-leilfs remount` unmounted, and `leil-mount` did not accept the current settings; its message is in the line before. Correct the settings: the node mounts by itself. |

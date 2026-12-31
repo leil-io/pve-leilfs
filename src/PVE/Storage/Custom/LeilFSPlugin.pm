@@ -16,6 +16,7 @@ use warnings;
 use Cwd ();
 use Digest::SHA ();
 use Errno ();
+use Fcntl qw(LOCK_EX LOCK_NB);
 use File::Basename ();
 use File::Path ();
 use IO::Select ();
@@ -483,13 +484,22 @@ sub assert_no_password_option {
     return;
 }
 
-# Whether a storage of an earlier version has the password among its options.
+# The mount option with the password of a storage of an earlier version, or
+# undef.
 sub password_in_options {
     my ($scfg) = @_;
 
-    return defined($scfg->{lfsoptions})
-        && !eval { assert_no_password_option($scfg->{lfsoptions}); 1 }
-        && $@ =~ m/^lfsoptions: the mount option/;
+    my @options = eval { parse_options($scfg->{lfsoptions} // '') };
+    return (grep { lc($_) =~ $PASSWORD_OPTION_RE } map { (split(/=/, $_, 2))[0] } @options)[0];
+}
+
+# How to get it out of there. Not in two steps: with the password in both
+# places, no node can mount the storage again.
+my sub move_password_hint {
+    my ($storeid) = @_;
+
+    return "Move it in one step: 'pvesm set $storeid --password --lfsoptions <the other"
+        . " options>', or '--delete lfsoptions' if there are no others";
 }
 
 sub assert_valid_config {
@@ -612,8 +622,10 @@ my sub mount_program_knows {
 }
 
 # Returns the arguments for leil-mount as a list, a checksum of everything that
-# decides how the storage gets mounted, and the option that mount_command() adds,
-# or undef. No argument can start with '-' unless this function put it there.
+# decides how the storage gets mounted, the option that mount_command() adds, or
+# undef, and the checksum of a mount without that option. The latter is what
+# version 0.3 recorded. No argument can start with '-' unless this function put
+# it there.
 #
 #   -H <master> -P <port> -S <subfolder> -c <password file> -o <option> ... <path>
 #
@@ -644,10 +656,13 @@ sub mount_arguments {
     push @args, $path;
 
     my $cache_limit = default_cache_limit(@options);
+    my $unlimited = Digest::SHA::sha1_hex(join("\0", @args, $credentials // ''));
     my $signature =
-        Digest::SHA::sha1_hex(join("\0", @args, $cache_limit // '', $credentials // ''));
+        defined($cache_limit)
+        ? Digest::SHA::sha1_hex(join("\0", @args, $cache_limit, $credentials // ''))
+        : $unlimited;
 
-    return (\@args, $signature, $cache_limit);
+    return (\@args, $signature, $cache_limit, $unlimited);
 }
 
 # Returns the command as a list of arguments. It is run without a shell.
@@ -889,35 +904,20 @@ my sub mount_lock_file {
     return "$LOCK_DIR/pve-leilfs-" . Digest::SHA::sha1_hex($path) . ".lock";
 }
 
-my $MOUNT_WHILE_LOCKED;
+# Runs $code while nothing mounts or unmounts on $path. Does not wait: returns 0
+# if something does.
+my sub if_not_mounting {
+    my ($path, $code) = @_;
 
-# Mounts the storage unless it is mounted. The lock makes sure that two
-# processes of this node, for example pvestatd and an API worker, cannot both
-# find the path unmounted and both run leil-mount.
-my sub leilfs_mount {
-    my ($class, $storeid, $scfg) = @_;
-
-    my $path = assert_valid_path($scfg->{path});
-
-    my $mounted = 0;
-    PVE::Tools::lock_file(
-        mount_lock_file($path),
-        LOCK_TIMEOUT,
-        sub {
-            return if leilfs_is_mounted($path); # read again, now that we hold the lock
-            $mounted = 1;
-            $MOUNT_WHILE_LOCKED->($class, $storeid, $scfg);
-        },
-    );
-    die $@ if $@;
-
-    # whether this process mounted it, or another one did in the meantime
-    return $mounted;
+    open(my $fh, '>>', mount_lock_file($path)) or return 0;
+    flock($fh, LOCK_EX | LOCK_NB) or return 0;
+    $code->();
+    return 1;
 }
 
 # Mounts the storage, which is not mounted. The caller holds the lock of the
 # mount point.
-$MOUNT_WHILE_LOCKED = sub {
+my $MOUNT_WHILE_LOCKED = sub {
     my ($class, $storeid, $scfg) = @_;
 
     my $path = assert_valid_path($scfg->{path});
@@ -1168,9 +1168,10 @@ my sub write_state {
 }
 
 # Records that the storage is mounted on $path. $signature is the checksum of
-# the arguments it was mounted with if this process just mounted it. For a
-# mount that was there already and has no such record (mounted by version
-# 0.2, or the record got lost), the checksum of the current settings is taken.
+# the arguments it was mounted with if this process just mounted it. A mount that
+# was there already and has no such record was mounted by version 0.2 or by hand:
+# without the limit of the read cache. For the rest, its settings are taken to be
+# the current ones. The caller holds the lock of the mount point.
 my sub note_mount {
     my ($storeid, $path, $signature, $just_mounted) = @_;
 
@@ -1189,6 +1190,32 @@ my sub note_mount {
     );
 
     return;
+}
+
+# Mounts the storage unless it is mounted. The lock makes sure that two
+# processes of this node, for example pvestatd and an API worker, cannot both
+# find the path unmounted and both run leil-mount.
+my sub leilfs_mount {
+    my ($class, $storeid, $scfg) = @_;
+
+    my $path = assert_valid_path($scfg->{path});
+
+    my $mounted = 0;
+    PVE::Tools::lock_file(
+        mount_lock_file($path),
+        LOCK_TIMEOUT,
+        sub {
+            return if leilfs_is_mounted($path); # read again, now that we hold the lock
+            $mounted = 1;
+            $MOUNT_WHILE_LOCKED->($class, $storeid, $scfg);
+            # A process that finds the new mount must not take it for an old one.
+            note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, 1);
+        },
+    );
+    die $@ if $@;
+
+    # whether this process mounted it, or another one did in the meantime
+    return $mounted;
 }
 
 my sub forget_mount {
@@ -1481,6 +1508,23 @@ sub on_add_hook {
     }
 
     return;
+}
+
+# Proxmox VE calls this one with the settings before the change and those that it
+# takes away. A password on its own, while there is one among the mount options,
+# would go unnoticed until no node can mount the storage again.
+sub on_update_hook_full {
+    my ($class, $storeid, $scfg, $update, $delete, $sensitive) = @_;
+
+    my $option = password_in_options($scfg);
+    die "the storage has '$option' among its mount options, and with a password in both places it"
+        . " cannot be mounted. " . move_password_hint($storeid) . "\n"
+        if defined($option)
+        && defined($sensitive->{password})
+        && !defined($update->{lfsoptions})
+        && !grep { $_ eq 'lfsoptions' } ($delete // [])->@*;
+
+    return $class->on_update_hook($storeid, $update, $sensitive->%*);
 }
 
 # Runs before a change of a storage is written to the configuration, with the
@@ -1807,21 +1851,22 @@ my sub update_attributes {
 # A storage can be mounted while its settings are not, or no longer, accepted:
 # mounted by an earlier version of this plugin, or changed in storage.cfg by
 # hand. Leave the mount to the guests that use it, and say what will happen.
-# Returns the checksum of mount_arguments() for settings that are accepted.
+# Returns the two checksums of mount_arguments(), with and without the limit of
+# the read cache, for settings that are accepted.
 my sub check_settings_of_mount {
     my ($storeid, $scfg) = @_;
 
-    my $signature = eval {
+    my ($signature, $unlimited) = eval {
         assert_valid_config($scfg);
-        (mount_arguments($scfg, $storeid))[1];
+        (mount_arguments($scfg, $storeid))[1, 3];
     };
-    return $signature if defined($signature);
+    return ($signature, $unlimited) if defined($signature);
 
     chomp(my $err = $@);
     warn_once($storeid, "$err - the storage stays mounted, but this node cannot mount it again,"
             . " for example after a reboot, until the setting is corrected");
 
-    return undef;
+    return;
 }
 
 # pvestatd calls this every few seconds for every enabled storage, so the
@@ -1837,13 +1882,10 @@ sub activate_storage {
 
     # accepted for a storage of an earlier version, and worth saying once
     warn_once($storeid, "the password of the master is among its mount options, where every user"
-            . " of a node can read it. Move it in one step: 'pvesm set $storeid --password"
-            . " --lfsoptions <the other options>', or '--delete lfsoptions' if there are no"
-            . " others")
-        if password_in_options($scfg);
+            . " of a node can read it. " . move_password_hint($storeid))
+        if defined(password_in_options($scfg));
 
     my $mounted = leilfs_is_mounted($path, $cache->{mountdata});
-    my $signature;
 
     if ($mounted) {
         # For a while after the master is back, or when it hangs, it takes
@@ -1852,31 +1894,42 @@ sub activate_storage {
         die "unable to activate storage '$storeid' - the mount on '$path' does not answer\n"
             if !defined($PROBE_MOUNT->($path));
 
-        $signature = check_settings_of_mount($storeid, $scfg);
+        my ($signature, $unlimited) = check_settings_of_mount($storeid, $scfg);
+        my $state = read_state($storeid);
+        my $is_known = sub { $state && $state->{path} eq $path && $state->{mount} eq $_[0] };
 
         # Mounted with other settings than the storage has now. The mount
         # stays: taking it away is for the administrator to decide, with
-        # 'pve-leilfs remount'.
-        my $state = read_state($storeid);
-        warn_once($storeid, "its settings changed since it was mounted on node '$node'. The"
-                . " mount keeps the earlier ones until the storage is mounted again: run"
-                . " 'pve-leilfs remount $storeid' on this node when no guest on it uses the"
-                . " storage, or reboot the node")
-            if defined($signature)
-            && $state
-            && $state->{path} eq $path
-            && $state->{mount} ne ''
-            && $state->{mount} ne $signature;
+        # 'pve-leilfs remount'. Another process can be mounting it right now, and
+        # writes the record when it is done.
+        if (
+            !$is_known->($signature // '')
+            && if_not_mounting(
+                $path,
+                sub {
+                    note_mount($storeid, $path, $unlimited);
+                    $state = read_state($storeid);
+                },
+            )
+            && defined($signature)
+            && !$is_known->($signature)
+        ) {
+            my $again = "until the storage is mounted again: run 'pve-leilfs remount $storeid' on"
+                . " this node when no guest on it uses the storage, or reboot the node";
+            warn_once($storeid, $is_known->($unlimited)
+                ? "it was mounted on node '$node' without the limit for its read cache, by an"
+                    . " earlier version of this plugin or by hand. It can take most of the memory"
+                    . " of the node $again"
+                : "its settings changed since it was mounted on node '$node'. The mount keeps the"
+                    . " earlier ones $again");
+        }
     }
 
     my $just_mounted = 0;
     if (!$mounted) {
         $just_mounted = leilfs_mount($class, $storeid, $scfg);
         $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
-        $signature = eval { (mount_arguments($scfg, $storeid))[1] };
     }
-
-    note_mount($storeid, $path, $signature, $just_mounted);
 
     eval { $class->SUPER::activate_storage($storeid, $scfg, $cache) };
     if (my $err = $@) {
@@ -1894,9 +1947,8 @@ sub activate_storage {
             . " endpoint is not connected\"), mounting the storage again. Guests on node"
             . " '$node' that had disks on it have to be stopped and started.\n";
 
-        $just_mounted = leilfs_mount($class, $storeid, $scfg);
+        leilfs_mount($class, $storeid, $scfg);
         $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
-        note_mount($storeid, $path, eval { (mount_arguments($scfg, $storeid))[1] }, $just_mounted);
 
         $class->SUPER::activate_storage($storeid, $scfg, $cache);
     }
@@ -2057,9 +2109,15 @@ sub diagnose {
     }
 
     if (my ($has_password) = $try->(sub { (read_credentials($storeid))[0] ? 1 : 0 })) {
-        if (password_in_options($scfg)) {
-            $add->('warn', 'the password is among the mount options, where every user of this node'
-                . " can read it. 'pvesm set $storeid --password' keeps it in a file");
+        my $option = password_in_options($scfg);
+        if (defined($option) && $has_password) {
+            $add->('fail', "the storage has a password, and '$option' among its mount options, so"
+                . " it cannot be mounted again. Take the option out: 'pvesm set $storeid"
+                . " --lfsoptions <the other options>', or '--delete lfsoptions' if there are no"
+                . ' others');
+        } elsif (defined($option)) {
+            $add->('warn', 'the password of the master is among its mount options, where every'
+                . ' user of a node can read it. ' . move_password_hint($storeid));
         } else {
             $add->('info', $has_password ? 'a password is set' : 'no password is set');
         }
@@ -2110,12 +2168,19 @@ sub diagnose {
     }
 
     my $state = read_state($storeid);
-    my $signature = eval { (mount_arguments($scfg, $storeid))[1] };
-    if (!$state || $state->{path} ne $path || $state->{mount} eq '') {
-        $add->('info', 'there is no record of the settings it was mounted with');
-    } elsif (defined($signature) && $state->{mount} eq $signature) {
+    my ($signature, $unlimited) = eval { (mount_arguments($scfg, $storeid))[1, 3] };
+    my $recorded = $state && $state->{path} eq $path ? $state->{mount} : '';
+    $add->('info', 'there is no record of the settings it was mounted with') if $recorded eq '';
+    if (!defined($signature)) {
+        # the reason is in a line above
+    } elsif ($recorded eq $signature) {
         $add->('ok', 'it is mounted with the current settings');
-    } elsif (defined($signature)) {
+    } elsif ($signature ne $unlimited && ($recorded eq '' || $recorded eq $unlimited)) {
+        $add->('warn', 'it was mounted without the limit for its read cache, by an earlier version'
+                . ' of this plugin or by hand. It can take most of the memory of this node until'
+                . " it is mounted again: 'pve-leilfs remount $storeid', when no guest on this node"
+                . ' uses it');
+    } elsif ($recorded ne '') {
         $add->('warn', "it is mounted with earlier settings. The current ones take effect when"
                 . " it is mounted again: 'pve-leilfs remount $storeid', when no guest on this"
                 . " node uses it");

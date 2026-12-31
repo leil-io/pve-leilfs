@@ -237,8 +237,10 @@ lose their disks from this storage. So the plugin sets a limit of 10 %.
   took up to 1.6 GB with the limit, and 2.5 to 3.1 GB without it.
 - To set another limit, for example on nodes with a lot of memory, use the
   mount option `readcachemaxsizepercentage=5`. The number is the percentage.
+  In the file `/etc/leil/leil-mount.cfg` of a node, it has no effect.
 - A storage that was mounted before you installed version 0.4 gets the limit
   with its next mount: after a reboot, or with `pve-leilfs remount leil1`.
+  Until then, `pve-leilfs status` says that it has none.
 
 <a id="servers-on-nodes"></a>
 **LeilFS servers on a Proxmox VE node.** The master and the chunkservers can
@@ -643,8 +645,9 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Log says `... is not valid` or `the mount option '...' is not allowed` | A setting of the storage is one the plugin does not accept. | Correct it: Edit in the web interface, or `pvesm set`. |
 | Storage inactive after a reboot, log says `'nofail' is an option for /etc/fstab` (or another word) | An earlier version of the plugin accepted the word. LeilFS does not mount with it. | Take it out: `pvesm set leil1 --delete lfsoptions`, or with `--lfsoptions <the other options>` if there are more. The storage is mounted within about 10 seconds. |
 | Guests on one node report I/O errors, and the log says `the process of the mount on ... was gone ("Transport endpoint is not connected"), mounting the storage again` | The mount process on this node died. The plugin has mounted the storage again, but guests that were running still hold the dead files. Containers too: they are shown as running, without their disks. | Stop and start those guests (a reboot from inside the guest is not enough). Check the log for `Out of memory`: see [Memory of the nodes](#memory). New guests can start right away. Keep the log of the node for Leil Storage: `journalctl -b > node.log`. |
-| Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options, or installed version 0.4, which limits the [memory](#memory) of the mount. The node keeps its mount with the earlier settings. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
-| Editing a storage is refused with `the mount option 'sfspassword' is not accepted` | The storage has the password of the master among its mount options, from an earlier version. | Enter the password in the field Password and remove it from Mount Options, both before you save. On the command line: `pvesm set leil1 --password --lfsoptions <the other options>`. |
+| Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options. The node keeps its mount with the earlier settings. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
+| Log says `it was mounted on node ... without the limit for its read cache` | You installed version 0.4, which limits the [memory](#memory) of the mount, and the storage is still mounted from before. | The storage works. Soon: migrate the guests away and run `pve-leilfs remount leil1` on that node, or reboot it. |
+| A change is refused with `the mount option 'sfspassword' is not accepted`, or `the storage has 'sfspassword' among its mount options` | The storage has the password of the master among its mount options, from an earlier version. | Enter the password in the field Password and remove it from Mount Options, both before you save. On the command line: `pvesm set leil1 --password --lfsoptions <the other options>`. |
 | Log says `goal or trash time not set, new files get the ones of LeilFS` | LeilFS refused the goal or the trash time. The storage works, with the protection LeilFS gives by default. | The message ends with the reason. Usually the goal does not exist on the master, or the export does not allow it. Correct the goal; the node tries again within a minute. |
 | The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. How to set one: [Quota](#quota). |
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |

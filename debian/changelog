@@ -13,12 +13,14 @@ libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
     the mount options have no other limit. Without one it can take 60 %, for
     each storage. On a node that ran out of memory, the kernel ended
     leil-mount, and all guests lost their disks. For a storage that is
-    mounted, this takes effect with its next mount.
+    mounted, this takes effect with its next mount. Until then, the log and
+    "pve-leilfs status" say that it has no limit.
   * Do not wait for a mount that does not answer. pvestatd, "pvesm status"
     and "pve-leilfs status" could hang while the master was away and for up
     to a minute after it was back, or for as long as it hung.
   * "pve-leilfs status" says when the password of the master is among the
-    mount options.
+    mount options. Setting the password is refused while the option is still
+    there: with both, no node could mount the storage again.
   * Stop Proxmox Backup Server, if it runs on the node, before a LeilFS
     storage is unmounted. It keeps files of its datastores open. For a
     storage that is mounted, this takes effect with its next mount.

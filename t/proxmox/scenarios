@@ -76,7 +76,7 @@ exports() { compose exec -T leil-master sh -c 'cat > /etc/leil/leil-exports.cfg 
 t_password() {
     local status=0
     sh_on_node <<<'mkdir -p /mnt/leil-root; mountpoint -q /mnt/leil-root || leil-mount -H leil-master /mnt/leil-root >/dev/null 2>&1'
-    printf '%s\n' '* /pve rw,alldirs,maproot=0' '* /secret rw,maproot=0,password=Pa=ss!w0rd' '* . rw' | exports
+    printf '%s\n' '* /pve rw,alldirs,maproot=0' '* /secret rw,maproot=0,password=Pa=ss!w0rd' '* /old rw,maproot=0,password=Old.w0rd' '* . rw' | exports
     password_test || status=$?
     printf '%s\n' '* / rw,alldirs,maproot=0' '* . rw' | exports
     return "$status"
@@ -85,7 +85,7 @@ password_test() {
     sleep 2
     sh_on_node <<'END'
 mkdir -p /mnt/leil-root; mountpoint -q /mnt/leil-root || leil-mount -H leil-master /mnt/leil-root >/dev/null 2>&1
-mkdir -p /mnt/leil-root/secret
+mkdir -p /mnt/leil-root/secret /mnt/leil-root/old
 trap 'set +e; pvesm remove pw >/dev/null 2>&1 || true; umount /mnt/pve/pw 2>/dev/null || true' EXIT
 if printf 'wrong-one\n' | pvesm add leilfs pw --lfsmaster leil-master --lfssubfolder /secret --nodes node1 --password >/dev/null 2>&1 \
     && pvesm status --storage pw 2>/dev/null | grep -q ' active '; then echo 'a wrong password mounts'; exit 1; fi
@@ -94,6 +94,21 @@ pvesm add leilfs pw --lfsmaster leil-master --lfssubfolder /secret --nodes node1
 pvesm status --storage pw | grep -q ' active ' || { echo 'the right password does not mount'; exit 1; }
 ! grep -q 'w0rd' /etc/pve/storage.cfg || { echo 'the password is in storage.cfg'; exit 1; }
 ! ps axww -o args | grep -v grep | grep -q 'w0rd' || { echo 'the password is in the process list'; exit 1; }
+
+# a storage of an earlier version, with the password among its mount options
+pvesm remove pw >/dev/null; umount /mnt/pve/pw 2>/dev/null || true
+printf 'leilfs: pw\n\tpath /mnt/pve/pw\n\tlfsmaster leil-master\n\tlfssubfolder /old\n\tnodes node1\n\tcontent images\n\tshared 1\n\tlfsoptions sfspassword=Old.w0rd,readcachemaxsizepercentage=5\n\n' >> /etc/pve/storage.cfg
+pvesm status --storage pw 2>/dev/null | grep -q ' active ' || { echo 'a storage of an earlier version does not mount'; exit 1; }
+hint=$(pve-leilfs status pw | grep 'password' || true)
+[[ $hint == *"'pvesm set pw --password --lfsoptions <the other options>'"* ]] || { echo "status says: $hint"; exit 1; }
+if error=$(pvesm set pw --password 'Old.w0rd' 2>&1); then echo 'the password alone is accepted'; exit 1; fi
+[[ $error == *"'pvesm set pw --password --lfsoptions <the other options>'"* && $error != *w0rd* ]] || { echo "refused with: $error"; exit 1; }
+[ ! -e /etc/pve/priv/storage/pw.pw ] || { echo 'the refused password was stored'; exit 1; }
+# as the message says, with the password typed in
+printf 'Old.w0rd\nOld.w0rd\n' | script -qec "pvesm set pw --password --lfsoptions readcachemaxsizepercentage=5" /dev/null >/tmp/typed || { cat /tmp/typed; exit 1; }
+! grep -q 'w0rd' /etc/pve/storage.cfg || { echo 'the password is still in storage.cfg'; exit 1; }
+pve-leilfs remount pw >/dev/null; pvesm status --storage pw | grep -q ' active ' || { echo 'no mount after the password was moved'; exit 1; }
+! ps axww -o args | grep -v grep | grep -q 'w0rd' || { echo 'the password is still in the process list'; exit 1; }
 END
 }
 t_goal() {
@@ -281,16 +296,21 @@ if [ -e /root/old-version.deb ]; then
     if [ "$(dpkg-deb -f /root/old-version.deb Version | cut -d. -f1-2)" != "$(dpkg-deb -f "$new" Version | cut -d. -f1-2)" ]; then
         cp /etc/pve/storage.cfg /root/storage.cfg
         pvesm set "$S" --delete lfssnapshots; umount "$M"
+        rm -f "/run/pve-leilfs/$S" # the old version would not have this one
     fi
     dpkg -i --force-downgrade /root/old-version.deb >/dev/null 2>&1; pvesm status >/dev/null 2>&1
 fi
 trap 'set +e; [ ! -e /root/storage.cfg ] || { cp /root/storage.cfg /etc/pve/storage.cfg; rm /root/storage.cfg; }; rm -f /root/old-version.deb; qm stop 816 >/dev/null; qm destroy 816 --purge >/dev/null' EXIT
-echo "from $(dpkg-query -W -f '${Version}' libpve-storage-custom-leilfs-perl) to $(dpkg-deb -f "$new" Version)"
+old=$(dpkg-query -W -f '${Version}' libpve-storage-custom-leilfs-perl)
+echo "from $old to $(dpkg-deb -f "$new" Version)"
 qm create 816 --memory 64 --scsihw virtio-scsi-single --scsi0 "$S:1" >/dev/null; qm start 816 >/dev/null
 P=$(pgrep -f "leil-mount.* $M\$" | head -1); [ -n "$P" ]
 dpkg -i "$new" >/dev/null 2>&1; sleep 12
 [ "$P" = "$(pgrep -f "leil-mount.* $M\$" | head -1)" ] || { echo 'the upgrade changed the mount under a guest'; exit 1; }
 qm status 816 | grep -q running; pvesm status --storage "$S" | grep -q ' active '
+if dpkg --compare-versions "$old" lt 0.4; then
+    pve-leilfs status "$S" | grep -q 'without the limit for its read cache' || { pve-leilfs status "$S"; echo 'the missing limit is not reported'; exit 1; }
+fi
 curl -ks https://localhost:8006/ > /tmp/page; [ "$(grep -c 'leilfs.*\.js' /tmp/page)" = 1 ] || { grep -i leilfs /tmp/page; echo 'the form is not on the page once'; exit 1; }
 END
 }
@@ -603,6 +623,26 @@ pvesm remove own >/dev/null 2>&1; umount /mnt/pve/own 2>/dev/null; systemctl dis
 END
     return "$status"
 }
+# A mount of version 0.2: no limit of the read cache, and a record that has the
+# mount point only.
+t_old_mount() {
+    sh_on_node <<'END'
+trap 'set +e; pve-leilfs remount "$S" >/dev/null 2>&1' EXIT
+mapfile -d '' -t args < "/proc/$(pgrep -f "leil-mount .*$M\$" | head -1)/cmdline"
+old=(); for arg in "${args[@]}"; do case $arg in readcachemaxsizepercentage=*) unset 'old[-1]';; *) old+=("$arg");; esac; done
+pid=$(pgrep -f "leil-mount .*$M\$" | head -1); systemctl stop pvestatd; umount "$M"
+for i in $(seq 50); do [ -e "/proc/$pid" ] || break; sleep 0.2; done; "${old[@]}" >/dev/null 2>&1; mountpoint -q "$M"
+! pgrep -af "leil-mount .*$M\$" | grep -q readcache || { echo 'the mount has a limit'; exit 1; }
+echo "$M" > "/run/pve-leilfs/$S"; since=$(date '+%F %T'); systemctl start pvestatd; sleep 15
+journalctl -u pvestatd --since "$since" --no-pager | grep -q "storage '$S': it was mounted on node 'node1' without the limit for its read cache" || { journalctl -u pvestatd --since "$since" --no-pager | tail; exit 1; }
+report=$(pve-leilfs status "$S" || true)
+grep -q "WARN .*without the limit for its read cache.*'pve-leilfs remount $S'" <<<"$report" && ! grep -q 'with the current settings' <<<"$report" || { echo "$report"; exit 1; }
+pve-leilfs remount "$S" >/dev/null
+pgrep -af "leil-mount .*$M\$" | grep -q readcachemaxsizepercentage=10
+pve-leilfs status "$S" | grep -q 'with the current settings'
+END
+}
+
 t_one_service() {
     own_servers || return 1
     NODE=node2 sh_on_node <<'END' || return 1
@@ -622,6 +662,12 @@ grep -qx 'WantsMountsFor=/mnt/hdd1 /mnt/meta' $file || { cat /tmp/servers $file;
 # the next run has nothing to change
 pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
 grep -qx 'nothing to change' /tmp/servers || { cat /tmp/servers; exit 1; }
+# the chunkserver is down while the master runs: its disk stays in the setting
+/usr/bin/leil-chunkserver -c /etc/leil/chunkserver stop >/dev/null 2>&1; cp $file /tmp/before
+pve-leilfs servers --fix > /tmp/servers && { cat /tmp/servers; exit 1; }
+grep -q 'the chunkserver of this service does not run now' /tmp/servers && cmp /tmp/before $file || { cat /tmp/servers $file; exit 1; }
+systemctl restart test-both; sleep 5
+pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
 END
     restart_node2
     local status=0
@@ -659,6 +705,7 @@ check "package removed and installed again" t_reinstall
 check "a restart of the Proxmox VE services keeps the mount" t_services
 check "remount: refused under a guest, then done with new options" t_remount
 check "the read cache of the mount has a limit" t_read_cache
+check "a mount of an earlier version is reported: it has no limit" t_old_mount
 check "a dead mount is replaced" t_dead_mount
 check "a removed storage is unmounted" t_removed
 check "one chunkserver lost while writing and reading" t_chunkserver_lost

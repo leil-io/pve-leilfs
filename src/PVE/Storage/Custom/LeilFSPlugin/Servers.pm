@@ -204,11 +204,11 @@ sub find {
         if ($role eq 'chunkserver' && $kind eq 'service') {
             # one service can run several of them, each with a list of its own
             my $paths = configured_disks($pid);
-            if ($paths && (!exists($server->{paths}) || $server->{paths})) {
+            if ($paths) {
                 my %all = map { $_ => 1 } @$paths, ($server->{paths} // [])->@*;
                 $server->{paths} = [sort keys %all];
             } else {
-                $server->{paths} = undef;
+                $server->{unknown_paths} = 1;
             }
         }
     }
@@ -315,6 +315,15 @@ my sub own_file {
     return "$UNIT_DIR/$unit.d/$DROP_IN";
 }
 
+# In our file for a service that had a chunkserver when it was written. If other
+# servers of the service run, but not the chunkserver, its disks cannot be seen.
+my $CHUNKSERVER_NOTE = '# A chunkserver runs in this service.';
+
+my sub had_chunkserver {
+    my ($unit) = @_;
+    return scalar(grep { $_ eq $CHUNKSERVER_NOTE } read_first_lines(own_file($unit)));
+}
+
 my sub printable {
     my ($text) = @_;
     return $text =~ s/[^\x20-\x7e]/?/gr;
@@ -345,10 +354,19 @@ my sub check {
     my %is_mounted = map { $_ => 1 } @$mounted;
     my %disks = map { $_ => 1 } map { $_->{disks}->@* } @$servers;
     my %of_chunkserver = map { $_ => 1 } $chunkserver ? $chunkserver->{disks}->@* : ();
-    my $all_known = !$chunkserver || $chunkserver->{paths};
-    if (!$all_known) {
+    my $all_known = 1;
+    if ($chunkserver && $chunkserver->{unknown_paths}) {
         $by_hand->('its list of disks cannot be read. Only the disks that it uses now are checked');
-        # one that failed is not in use, and stays in the setting
+        $all_known = 0;
+    }
+    if (!$chunkserver && had_chunkserver($unit)) {
+        $by_hand->('the chunkserver of this service does not run now. Its disks stay in the setting.'
+            . " Start it, or, if this service has none anymore, delete $own_file and run"
+            . " 'pve-leilfs servers --fix'");
+        $all_known = 0;
+    }
+    # what is not in use can have failed, and stays in the setting
+    if (!$all_known) {
         $disks{$_} = 1 for grep { $asserts->{$_} eq $own_file } keys %$asserts;
     }
     if ($chunkserver) {
@@ -444,7 +462,13 @@ my sub check {
         }
     }
 
-    return { lines => \@lines, action => $action, open => $open, disks => \@disks };
+    return {
+        lines => \@lines,
+        action => $action,
+        open => $open,
+        disks => \@disks,
+        chunkserver => $chunkserver || had_chunkserver($unit) ? 1 : 0,
+    };
 }
 
 =head3 report
@@ -520,7 +544,7 @@ sub report {
         $add->($_->[0], "$role ($name): $_->[1]") for $result->{lines}->@*;
         $report->{open} = 1 if $result->{open};
         push $report->{fixes}->@*,
-            { action => $result->{action}, unit => $name, disks => $result->{disks} }
+            { unit => $name, map { $_ => $result->{$_} } qw(action disks chunkserver) }
             if $result->{action};
     }
 
@@ -549,17 +573,20 @@ sub report {
     return $report;
 }
 
-# Returns the text of the setting for a server.
+# Returns the text of the setting for a service. $chunkserver says whether a
+# chunkserver is one of its servers.
 sub drop_in {
-    my (@disks) = @_;
+    my ($disks, $chunkserver) = @_;
 
+    my @disks = @$disks;
+    my $note = $chunkserver ? "$CHUNKSERVER_NOTE\n" : '';
     my $text = <<"TEXT";
 # Written by 'pve-leilfs servers --fix'. To undo it, delete this file and run
 # 'systemctl daemon-reload'.
 #
 # When the node shuts down, stop this server of LeilFS after the guests and
 # the LeilFS storages of Proxmox VE.
-[Unit]
+${note}[Unit]
 Wants=$TARGET
 Before=$TARGET
 TEXT
@@ -597,14 +624,14 @@ sub fix {
 
     my $use_target;
     for my $fix ($report->{fixes}->@*) {
-        my ($unit, $action, $disks) = @$fix{qw(unit action disks)};
+        my ($unit, $action, $disks, $chunkserver) = @$fix{qw(unit action disks chunkserver)};
         $try->(sub {
             die "cannot write a setting for '$unit'\n"
                 if grep { $_ !~ $MOUNT_POINT_RE } @$disks or $unit !~ $UNIT_RE;
             my $file = own_file($unit);
             if ($action eq 'write') {
                 mkdir(File::Basename::dirname($file));
-                PVE::Tools::file_set_contents($file, drop_in(@$disks), 0644);
+                PVE::Tools::file_set_contents($file, drop_in($disks, $chunkserver), 0644);
                 push @lines, "wrote $file";
                 push @lines, '  the service now needs: ' . join(' ', @$disks) if @$disks;
             } elsif ($action eq 'remove') {

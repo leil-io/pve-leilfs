@@ -9,7 +9,7 @@
 |---|---|
 | `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `leil`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
-| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 27 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 31 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
+| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 28 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 31 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
 | G5 to G10 | passed once with LeilFS 5.13.0, on one Linux machine without Proxmox VE, with `qemu-io` or `fio` in place of a guest. Not checked: G6 on a client before 5.10.0 |
 | The user guide section "Two servers that stand in for each other": loss of the machine with the master, the steps by hand, a running guest, restore from Proxmox Backup Server 4.2.16, return of the machine; `umount -f -l` with programs that hang | tried once by hand on 29 December 2026, in the containers of `t/proxmox` |
 | **Everything below, in virtual machines**: three nodes with Proxmox VE 9.3.1, LeilFS 5.13.0 with one master and six chunkservers | passed on 31 December 2026, see [Result](#result). The three main findings are corrected since then; the parts to repeat are listed there |
@@ -554,8 +554,10 @@ Needs G5.
    option 'sfspassword' is not accepted for a storage that is added or
    changed", and so is the same in the form. A storage that has the option
    from 0.2.0 (see test 22, step 5) is still mounted with it, and its node
-   logs once where the password belongs. Move it in one step, as the message
-   says: `pvesm set <ID> --password --lfsoptions <the other options>`. The
+   logs once where the password belongs, and `pve-leilfs status` says the same.
+   `pvesm set <ID> --password` alone is refused. Move it in one step, as the
+   message says: `pvesm set <ID> --password --lfsoptions <the other options>`,
+   then `pve-leilfs remount <ID>` on a node without guests works. The
    storage is never refused a mount in between. `--lfsoptions
    sfsdonotrememberpassword` is accepted, with and without a password.
 6. `pvesm set leilpw --delete password` removes the file. `pvesm remove
@@ -698,8 +700,10 @@ Needs G10. Extends test 14, step 1.
    shown again, the password never is. "Remove the password" removes
    `/etc/pve/priv/storage/<ID>.pw`.
 5. Upgrade from 0.2.0 with a storage mounted and in use: the package installs
-   without a new mount, `/run/pve-leilfs/leil1` gets a second line within 20
-   seconds, and nothing is logged. A storage with `sfspassword` among its
+   without a new mount, and `/run/pve-leilfs/leil1` gets a second line within 20
+   seconds. The log says once that the storage was mounted without the limit for
+   its read cache, and `pve-leilfs status leil1` says it until `pve-leilfs
+   remount leil1` or a reboot. A storage with `sfspassword` among its
    options stays mounted and is mounted again after a reboot, with one
    warning.
 6. On one node: `leil-mount --help 2>&1 | grep -i -E 'master|port|subfolder|meta|cfgfile|password'`.
@@ -763,3 +767,8 @@ To repeat, because it was changed after this run:
 | The read cache has a limit: memory of `leil-mount` during a backup of a large disk | 8, 15 | |
 | `pve-leilfs status` and pvestatd do not wait for a mount that does not answer | 14 step 2 | |
 | A master and a chunkserver in one service, and a chunkserver whose list of disks cannot be read | 23 | |
+
+Also changed after this run, and tested in containers, the first with the
+package of 0.2.0: a storage that is still mounted from an earlier version says
+that it has no limit for its read cache (test 22, step 5), and a password is
+refused while one is among the mount options (test 18, step 5).

@@ -385,6 +385,46 @@ unlike(join("\n", map { $_->[1] } $report->()->{lines}->@*), qr/RequiresMountsFo
 both(RequiresMountsFor => '/mnt/md /mnt/hd2');
 like(join("\n", map { $_->[1] } $report->()->{lines}->@*), qr/RequiresMountsFor stops all of it when \/mnt\/hd2 fails/, '... but not one disk of its chunkserver');
 
+# ... and the chunkserver does not run now: its disks are not known, and stay
+my $stop = sub {
+    my ($program) = @_;
+    remove_tree($_) for grep { readlink("$_/exe") =~ m/$program/ } glob("$tmp/proc/*");
+};
+both();
+$fix->($report->());
+reload('both.service');
+$stop->('chunkserver');
+$r = $report->();
+is_deeply(
+    [map { "$_->[0] $_->[1]" } $r->{lines}->@*],
+    ["warn master (both.service): the chunkserver of this service does not run now. Its disks stay in the setting. Start it, or, if this service has none anymore, delete $tmp/units/both.service.d/pve-leilfs.conf and run 'pve-leilfs servers --fix'", "ok master (both.service): $OK"],
+    'the chunkserver of a service with other servers is down: that is said',
+);
+is(outcome($r), 'open', '... and its disks are not taken for some that were taken out');
+# a master can be in a service for a while only, for example after a failover
+both();
+$fix->($report->());
+reload('both.service');
+$stop->('master');
+$r = $report->();
+is(outcome($r), 'write:both.service', 'the disk of a master that is gone can be taken out');
+($lines) = $fix->($r);
+is($lines->[1], '  the service now needs: /mnt/hd1 /mnt/hd2', '... and the disks of the chunkserver stay');
+unlike(slurp("$tmp/units/both.service.d/pve-leilfs.conf"), qr/\/mnt\/md/, '... without it');
+# the setting is written again while the chunkserver is down
+both();
+$fix->($report->());
+reload('both.service');
+$stop->('chunkserver');
+push @$node_mounts, ['/dev/x', '/mnt/md2', 'xfs', 'rw', 0, 0];
+symlink('/mnt/md2/metadata.lock', (glob("$tmp/proc/*"))[0] . '/fd/8');
+$r = $report->();
+is(outcome($r), 'write:both.service open', 'a new disk of the master is written meanwhile');
+($lines) = $fix->($r);
+is($lines->[1], '  the service now needs: /mnt/hd1 /mnt/hd2 /mnt/md /mnt/md2', '... next to the disks of the chunkserver');
+reload('both.service');
+is(outcome($report->()), 'open', '... and the setting still knows that there was one');
+
 # two chunkservers in one service, each with a list of its own
 node(mounted => ['/mnt/hd1', '/mnt/hd2', '/mnt/hd3'], list => ['/mnt/hd1'], uses => ['/mnt/hd1']);
 {
@@ -396,6 +436,13 @@ node(mounted => ['/mnt/hd1', '/mnt/hd2', '/mnt/hd3'], list => ['/mnt/hd1'], uses
     is($lines->[1], '  the service now needs: /mnt/hd1 /mnt/hd2 /mnt/hd3', 'the lists of two chunkservers in one service are joined');
     unlink("$tmp/etc/cs2.hdd");
     is($report->()->{open}, 1, '... and if one cannot be read, that is said');
+    write_file("$tmp/etc/cs.hdd", "/mnt/hd1\n/mnt/hd4\n");
+    write_file("$tmp/etc/fstab", "/dev/y /mnt/hd4 xfs nofail 0 0\n");
+    $r = $report->();
+    ok((grep { $_->[1] eq 'chunkserver (cs.service): /mnt/hd4 is in its list of disks, but it is not mounted' } $r->{lines}->@*),
+        '... while the list of the other one still counts, also for a disk that is not mounted') or diag(explain($r->{lines}));
+    ($lines) = $fix->($r);
+    is($lines->[1], '  the service now needs: /mnt/hd1 /mnt/hd2 /mnt/hd4', '... which the setting gets, too');
 }
 
 # disks of the network, and services after remote-fs.target
