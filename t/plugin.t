@@ -97,9 +97,17 @@ sub read_lines {
 # Logs its arguments, one call per line, and adds a FUSE mount on its last
 # argument to the mount table, after a moment in which a second caller could
 # find the path unmounted.
+# The help is a part of what version 5.13.0 prints.
+my $help = <<'EOF';
+if [ "$1" = --help ]; then
+    echo '    -o readahead=KB             set max readahead'
+    echo '    -o readcachemaxsizepercentage=P  specifies the maximum percentage of system memory for the read cache (default: 60%)'
+    exit 0
+fi
+EOF
 my $fake_leil_mount = <<"EOF";
 #!/bin/sh
-sleep 0.3
+${help}sleep 0.3
 echo "\$*" >> $mount_log
 for path in "\$@"; do :; done
 echo "leilfs#master:9421 \$path fuse rw,nosuid,nodev 0 0" >> $mounts_file
@@ -141,6 +149,9 @@ write_file($mounts_file, "/dev/sda1 / ext4 rw 0 0\n");
 }
 
 our $probe_result = sub { return 0 };
+
+# the option that limits the read cache of every mount, unless the storage has one
+my @limit = ('-o', 'readcachemaxsizepercentage=10');
 
 # Whether a master answers: undef asks the network, as the plugin does.
 our $master_answers = 1;
@@ -565,14 +576,15 @@ is_deeply(
         '-S', '/proxmox',
         '-o', 'big_writes',
         '-o', 'cache=1',
+        @limit,
         "$tmp/mnt/one",
     ],
     'leil-mount -H <master> -P <port> -S <subfolder> -o <option> <path>',
 );
 is_deeply(
     $class->can('mount_command')->({ path => '/mnt/pve/x' }),
-    ["$tmp/usr-bin/leil-mount", '-P', 9421, '/mnt/pve/x'],
-    'the port defaults to 9421, nothing else is passed unless set',
+    ["$tmp/usr-bin/leil-mount", '-P', 9421, @limit, '/mnt/pve/x'],
+    'the port defaults to 9421, and only the limit of the read cache is passed unless set',
 );
 for my $bad (
     { lfsmaster => 'a;b' }, { lfsport => '1;2' }, { lfssubfolder => '/a b' }, { lfsoptions => 'a;b' },
@@ -599,14 +611,47 @@ is_deeply(
         '-o', 'x=1',
         '-o', 'y',
         '-o', 'z=2',
+        @limit,
         '/mnt/pve/x',
     ],
     'settings of version 0.1: one "-o" per option, subfolder with a leading "/"',
 );
 for my $folder (sort keys %folders) {
     my $cmd = $class->can('mount_command')->({ path => '/mnt/pve/x', lfssubfolder => $folder });
-    is_deeply($cmd, ["$tmp/usr-bin/leil-mount", '-P', 9421, '-S', $folders{$folder}, '/mnt/pve/x'],
+    is_deeply($cmd, ["$tmp/usr-bin/leil-mount", '-P', 9421, '-S', $folders{$folder}, @limit, '/mnt/pve/x'],
         "-S for subfolder '$folder'");
+}
+
+# The limit of the read cache
+
+for my $own ('readcachemaxsizepercentage=30', 'ro,ReadCacheMaxSizePercentage=30') {
+    my $cmd = $class->can('mount_command')->({ path => '/mnt/pve/x', lfsoptions => $own });
+    is(scalar(grep { m/^readcachemaxsizepercentage/i } @$cmd), 1, "'$own': there is no second limit");
+    is((grep { m/^readcachemaxsizepercentage/i } @$cmd)[0] =~ s/.*=//r, 30, '... and it is the one of the storage');
+}
+{
+    my $limited = ($class->can('mount_arguments')->({ path => '/mnt/pve/x' }))[1];
+    my $own = ($class->can('mount_arguments')->({ path => '/mnt/pve/x', lfsoptions => 'readcachemaxsizepercentage=30' }))[1];
+    isnt($own, $limited, 'the limit is a part of the checksum of the arguments');
+
+    # an old client: the option is not in its help, or it has no help
+    for my $old ("#!/bin/sh\necho '    -o readcachesize=N'\n", "#!/bin/sh\nexit 1\n") {
+        write_file("$tmp/usr-bin/leil-mount", $old, 0755);
+        my $cmd;
+        my $warning = warnings_of(sub { $cmd = $class->can('mount_command')->({ path => '/mnt/pve/x' }) });
+        is_deeply($cmd, ["$tmp/usr-bin/leil-mount", '-P', 9421, '/mnt/pve/x'], 'a client that does not know the option does not get it');
+        like($warning, qr/^\Q$tmp\E\/usr-bin\/leil-mount does not know the option 'readcachemaxsizepercentage=10'\. Its read cache can take most of the memory/, '... and that is said');
+    }
+    install_leil_mount('usr-bin');
+}
+
+# The question to the mount, with the file system itself. One that does not
+# answer needs a real mount: see t/proxmox/scenarios.
+{
+    my $probe = $class->can('probe_mount');
+    is($probe->($tmp), 0, 'a directory answers');
+    is($probe->("$tmp/no-such-directory"), POSIX::ENOENT(), 'one that does not exist answers with an error');
+    is(waitpid(-1, POSIX::WNOHANG()), -1, 'no child is left behind');
 }
 
 {
@@ -636,7 +681,7 @@ ok(!$class->status('one', $scfg, {}), 'not active before it is mounted');
 ok(eval { $class->activate_storage('one', $scfg, {}); 1 }, 'activation') or diag($@);
 is_deeply(
     [read_lines($mount_log)],
-    ["-H leil-master.example.com -P 9500 -S /proxmox -o big_writes -o cache=1 $tmp/mnt/one"],
+    ["-H leil-master.example.com -P 9500 -S /proxmox -o big_writes -o cache=1 @limit $tmp/mnt/one"],
     'leil-mount was run once, with the arguments of the storage',
 );
 ok(-d "$tmp/mnt/one/$_", "content directory $_ exists") for qw(images template/iso dump);
@@ -669,14 +714,14 @@ for my $pid (@pids) {
 is($failed, 0, 'five activations at the same time all succeed');
 is_deeply(
     [read_lines($mount_log)],
-    ["-H leil-master.example.com -P 9421 $tmp/mnt/two"],
+    ["-H leil-master.example.com -P 9421 @limit $tmp/mnt/two"],
     '... and leil-mount ran once',
 );
 is(scalar(grep { m{ \Q$tmp\E/mnt/two } } read_lines($mounts_file)), 1, '... for one mount');
 
 # leil-mount fails, or does not mount
 
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho 'can not connect to master' >&2\nexit 1\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}echo 'can not connect to master' >&2\nexit 1\n", 0755);
 my $scfg3 = { $scfg2->%*, path => "$tmp/mnt/three" };
 ok(!eval { $class->activate_storage('three', $scfg3, {}); 1 }, 'activation fails if leil-mount fails');
 like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount failed: can not connect to master$/,
@@ -709,7 +754,7 @@ unlike($@, qr/Secret/, '... which is masked too');
 
 # leil-mount does not finish in time: Proxmox VE names the whole command in
 # its error for that, the plugin does not
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexec sleep 30\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}exec sleep 30\n", 0755);
 {
     no warnings 'once';
     local $PVE::Storage::Custom::LeilFSPlugin::MOUNT_TIMEOUT = 1;
@@ -735,7 +780,7 @@ like($@, qr/^unable to mount storage 'three' on '\S+mnt\/three': leil-mount fail
 unlike($@, qr/Secret|sfspassword|command '/, '... without the command and its password');
 
 # leil-mount repeats its options in what it prints
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho \"bad option: \$*\" >&2\necho 'usage: leil-mount ...' >&2\nexit 1\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}echo \"bad option: \$*\" >&2\necho 'usage: leil-mount ...' >&2\nexit 1\n", 0755);
 ok(
     !eval { $class->activate_storage('three', { $scfg3->%*, lfsoptions => 'sfspassword=Secret.1,ro' }, {}); 1 },
     'activation fails if leil-mount complains about its options',
@@ -743,7 +788,7 @@ ok(
 like($@, qr/ - bad option: .* -o sfspassword=\*\*\* -o ro /, 'the error has what leil-mount printed');
 unlike($@, qr/Secret/, '... with the password masked');
 
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\nexit 0\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}exit 0\n", 0755);
 {
     no warnings 'once';
     local $PVE::Storage::Custom::LeilFSPlugin::MOUNT_WAIT = 1;
@@ -858,7 +903,7 @@ EOF
     my $scfg5 = { $scfg2->%*, path => $path };
     my $unit = $class->can('scope_unit_name')->($path);
     my $show = "show --property=ActiveState --value $unit";
-    my $mount_line = "-H leil-master.example.com -P 9421 $path";
+    my $mount_line = "-H leil-master.example.com -P 9421 @limit $path";
 
     unlink($mount_log);
     ok(eval { $class->activate_storage('five', $scfg5, {}); 1 }, 'activation with systemd') or diag($@);
@@ -1164,12 +1209,12 @@ ok(!eval { $class->can('credentials_file')->('../x'); 1 }, '... and only for the
 
 is_deeply(
     $class->can('mount_command')->($secret, 'secret'),
-    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', $pw_file, "$tmp/mnt/secret"],
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', $pw_file, @limit, "$tmp/mnt/secret"],
     'leil-mount gets the file with -c, not the password',
 );
 is_deeply(
     $class->can('mount_command')->($secret),
-    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, "$tmp/mnt/secret"],
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, @limit, "$tmp/mnt/secret"],
     'without the ID of a storage there is no password',
 );
 my $mount_arguments = $class->can('mount_arguments');
@@ -1217,7 +1262,7 @@ $class->on_add_hook('secret', $secret, password => 'Secret.1');
 $storage_cfg = "leilfs: secret\n\tpath $tmp/mnt/secret\n";
 unlink($mount_log);
 ok(eval { $class->activate_storage('secret', $secret, {}); 1 }, 'activation with a password') or diag($@);
-is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file $tmp/mnt/secret"],
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9421 -c $pw_file @limit $tmp/mnt/secret"],
     'mounts with the password file');
 warnings_of(sub { $class->on_delete_hook('secret', $secret) });
 ok(!-e $pw_file, 'removal of the storage removes its password');
@@ -1255,7 +1300,7 @@ for my $options ('sfsdonotrememberpassword', 'ro,SfsDoNotRememberPassword') {
 $class->on_update_hook('pwopt', {}, password => 'Secret.1');
 is_deeply(
     $class->can('mount_command')->(settings_of('pwopt', lfsoptions => 'sfsdonotrememberpassword'), 'pwopt'),
-    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', "$tmp/priv/storage/pwopt.pw", '-o', 'sfsdonotrememberpassword', "$tmp/mnt/pwopt"],
+    ["$tmp/usr-bin/leil-mount", '-H', 'leil-master.example.com', '-P', 9421, '-c', "$tmp/priv/storage/pwopt.pw", '-o', 'sfsdonotrememberpassword', @limit, "$tmp/mnt/pwopt"],
     'it goes together with the setting password',
 );
 $class->on_update_hook('pwopt', {}, password => undef);
@@ -1511,7 +1556,7 @@ my $remount = sub { return $class->remount('changed', $_[0] // $changed) };
 unlink($mount_log, $umount_log);
 is(eval { $remount->() }, 1, 'remount of a storage that nothing uses') or diag($@);
 is_deeply([read_lines($umount_log)], ["$tmp/mnt/changed"], 'unmounts, with a plain umount');
-is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9500 -o big_writes -o cacheexpirationtime=0 $tmp/mnt/changed"],
+is_deeply([read_lines($mount_log)], ["-H leil-master.example.com -P 9500 -o big_writes -o cacheexpirationtime=0 @limit $tmp/mnt/changed"],
     'and mounts with the new settings');
 is((read_lines("$tmp/state/changed"))[1], ($mount_arguments->($changed, 'changed'))[1], 'which are recorded');
 $warning = warnings_of(sub { $class->activate_storage('changed', $changed, {}) });
@@ -1581,7 +1626,7 @@ is($@, "storage 'changed' is not for node '$node'\n", '... with the reason');
 ok(!-e $umount_log && !-e $mount_log, 'none of these touched the mount');
 
 # the new settings do not work: say that the storage is not mounted now
-write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\necho 'access denied' >&2\nexit 1\n", 0755);
+write_file("$tmp/usr-bin/leil-mount", "#!/bin/sh\n${help}echo 'access denied' >&2\nexit 1\n", 0755);
 ok(!eval { $remount->(); 1 }, 'remount with settings that leil-mount does not accept');
 is($@, "unable to mount storage 'changed' on '$tmp/mnt/changed': leil-mount failed: access denied\nStorage 'changed' is NOT mounted on node '$node' now. Correct its settings: the node then mounts it by itself.\n",
     'says why, and that the storage is not mounted now');
@@ -1633,8 +1678,9 @@ for my $answer (undef, 0, POSIX::EIO()) {
     unlink($mount_log, $umount_log);
     local $probe_result = sub { push @probed, $_[0]; return $answer };
     ok(!eval { $class->activate_storage('dead', $dead, {}); 1 }, 'a mount that does not answer is not active');
-    like($@, qr/^unable to activate storage 'dead' - directory '\Q$dead_dir\E' does not exist or is unreachable$/,
-        '... with the error of Proxmox VE');
+    my $reason = defined($answer) ? "directory '$dead_dir' does not exist or is unreachable"
+        : "the mount on '$dead_dir' does not answer"; # Proxmox VE is not asked: that could block
+    is($@, "unable to activate storage 'dead' - $reason\n", '... with the reason');
     ok(!-e $umount_log && !-e $mount_log, '... and is left alone: ' . (defined($answer) ? "error $answer" : 'no answer'));
 }
 ok(scalar(@probed), 'the mount was asked');
@@ -2003,7 +2049,7 @@ leil_calls();
             'fail: the master leil-master.example.com does not answer on port 9421',
             "ok: mounted on $tmp/mnt/diag",
             'fail: the process of the mount is gone ("Transport endpoint is not connected")',
-            'warn: goal or trash time are not set by this node yet',
+            'info: goal, trash time and quota cannot be checked',
         ],
         'report for a storage with everything wrong',
     ) or diag(explain($broken));

@@ -133,7 +133,7 @@ my sub configured_disks {
     my $list;
     if (defined($config)) {
         for my $line (read_first_lines($config)) {
-            $list = $1 if $line =~ m/^\s*HDD_CONF_FILENAME\s*=\s*(\S.*?)\s*\z/;
+            $list = $1 if $line =~ m/^\s*HDD_CONF_FILENAME\s*=\s*([^\s#].*?)\s*(?:\s#.*)?\z/;
         }
     }
     $list //= $default->('hdd') // return undef;
@@ -201,8 +201,16 @@ sub find {
         my $server = $servers{"$role $kind $name"} //=
             { role => $role, kind => $kind, name => $name, disks => {} };
         $server->{disks}->{$_} = 1 for @disks;
-        $server->{paths} //= configured_disks($pid)
-            if $role eq 'chunkserver' && $kind eq 'service';
+        if ($role eq 'chunkserver' && $kind eq 'service') {
+            # one service can run several of them, each with a list of its own
+            my $paths = configured_disks($pid);
+            if ($paths && (!exists($server->{paths}) || $server->{paths})) {
+                my %all = map { $_ => 1 } @$paths, ($server->{paths} // [])->@*;
+                $server->{paths} = [sort keys %all];
+            } else {
+                $server->{paths} = undef;
+            }
+        }
     }
 
     return [
@@ -312,14 +320,16 @@ my sub printable {
     return $text =~ s/[^\x20-\x7e]/?/gr;
 }
 
-# Looks at the settings of a server of the kind 'service'. Returns what was
-# found as a list of level and text, what fix() can do about it ('write' or
+# Looks at the settings of a service with one or more servers. It has one
+# setting for all of them, so that needs the disks of all of them. Returns what
+# was found as a list of level and text, what fix() can do about it ('write' or
 # 'remove' the file, 'start' the target, or undef), whether something is left
 # that fix() does not do, and the mount points of all disks.
 my sub check {
-    my ($server, $mounted, $scopes, $target_is_active) = @_;
+    my ($unit, $servers, $mounted, $scopes, $target_is_active) = @_;
 
-    my ($unit, $role) = @$server{qw(name role)};
+    my ($chunkserver) = grep { $_->{role} eq 'chunkserver' } @$servers;
+    my $own_file = own_file($unit);
     my (@lines, $write, $open);
     my $fixable = sub { push @lines, ['warn', $_[0]]; $write = 1; };
     my $by_hand = sub { push @lines, ['warn', $_[0]]; $open = 1; };
@@ -333,27 +343,30 @@ my sub check {
     # Its disks are those that it uses, and those in its list. A disk that is not
     # mounted is known from /etc/fstab, or from the settings of the service.
     my %is_mounted = map { $_ => 1 } @$mounted;
-    my %disks = map { $_ => 1 } $server->{disks}->@*;
-    my $all_known = $role ne 'chunkserver' || $server->{paths};
-    if ($role eq 'chunkserver') {
-        $by_hand->('its list of disks cannot be read. Only the disks that it uses now are checked')
-            if !$all_known;
+    my %disks = map { $_ => 1 } map { $_->{disks}->@* } @$servers;
+    my %of_chunkserver = map { $_ => 1 } $chunkserver ? $chunkserver->{disks}->@* : ();
+    my $all_known = !$chunkserver || $chunkserver->{paths};
+    if (!$all_known) {
+        $by_hand->('its list of disks cannot be read. Only the disks that it uses now are checked');
+        # one that failed is not in use, and stays in the setting
+        $disks{$_} = 1 for grep { $asserts->{$_} eq $own_file } keys %$asserts;
+    }
+    if ($chunkserver) {
         my @known = (@$mounted, fstab_mount_points(), keys %$asserts);
-        for my $path (($server->{paths} // [])->@*) {
+        for my $path (($chunkserver->{paths} // [])->@*) {
             my $disk = mount_point_of($path, @known);
             if (!defined($disk)) {
                 $by_hand->("$path in its list of disks is on the system disk. If a disk belongs"
                     . ' there, mount it');
                 next;
             }
-            $disks{$disk} = 1;
+            $disks{$disk} = $of_chunkserver{$disk} = 1;
             $by_hand->("$disk is in its list of disks, but it is not mounted") if !$is_mounted{$disk};
         }
     }
     my @disks = sort keys %disks;
 
     my $after = after_target($unit, @disks);
-    my $own_file = own_file($unit);
     my $uses_target = $before{$TARGET};
     # the order against the mounts themselves, which the user guide has for
     # servers that cannot be ordered before the target
@@ -398,7 +411,7 @@ my sub check {
         if (grep { $_ eq $disk || index($_, "$disk/") == 0 } @requires) {
             $by_hand->("RequiresMountsFor stops all of it when $disk fails. Take this disk out of"
                 . " that line, 'systemctl cat $unit' shows the file")
-                if $role eq 'chunkserver';
+                if $of_chunkserver{$disk};
             next;
         }
         next if $wants{$disk} && $asserts->{$disk};
@@ -479,6 +492,9 @@ sub report {
         return $report;
     }
 
+    my %of_service;
+    push $of_service{ $_->{name} }->@*, $_ for grep { $_->{kind} eq 'service' } @$servers;
+
     for my $server (@$servers) {
         my ($role, $kind, $name) = @$server{qw(role kind name)};
         if ($kind eq 'container') {
@@ -494,7 +510,9 @@ sub report {
             next;
         }
 
-        my $result = eval { check($server, \@mounted, \@scopes, $target_is_active) };
+        my $together = delete($of_service{$name}) // next; # reported with another one
+        $role = join(' and ', map { $_->{role} } @$together);
+        my $result = eval { check($name, $together, \@mounted, \@scopes, $target_is_active) };
         if (!$result) {
             chomp(my $err = $@);
             $result = { lines => [['warn', $err]], open => 1 };

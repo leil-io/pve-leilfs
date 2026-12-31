@@ -161,6 +161,8 @@ EOF
     is($paths->(), undef, 'a list that is not there');
     write_file("$tmp/etc/my list", "/mnt/hd10\n");
     is_deeply($paths->(), ['/mnt/hd10'], 'a list with another name');
+    write_file("$tmp/etc/leil/leil-chunkserver.cfg", "HDD_CONF_FILENAME = $tmp/etc/my list  # disks of this node\n#HDD_CONF_FILENAME = /x\n");
+    is_deeply($paths->(), ['/mnt/hd10'], '... and with a comment behind it');
 }
 
 # A node with one chunkserver and one master, for the report
@@ -184,6 +186,19 @@ sub node {
     unit('remote-fs-pre.target', ActiveState => 'active');
     unit($_, Before => 'shutdown.target', After => 'network.target', LoadState => 'loaded') for 'cs.service', 'ma.service';
     unit_files($_, "# /etc/systemd/system/$_\n[Unit]\n") for 'cs.service', 'ma.service';
+}
+# The same node later, with other disks and a list that cannot be read. Units and
+# settings stay.
+sub node_files_without_list {
+    my (%node) = @_;
+    $node_mounts = [map { ['/dev/x', $_, 'xfs', 'rw', 0, 0] } '/', $node{mounted}->@*];
+    unlink("$tmp/etc/cs.hdd");
+    for my $dir (glob("$tmp/proc/*")) {
+        next if readlink("$dir/exe") !~ m/chunkserver/;
+        unlink(glob("$dir/fd/*"));
+        my $fd = 3;
+        symlink("$_/.lock", "$dir/fd/" . $fd++) for $node{uses}->@*;
+    }
 }
 # Puts the file that fix() wrote where the stand-in for systemctl finds it.
 sub reload {
@@ -329,6 +344,59 @@ node(no_list => 1);
 $r = $report->();
 is($r->{lines}->[0]->[1], 'chunkserver (cs.service): its list of disks cannot be read. Only the disks that it uses now are checked', 'a list that cannot be read is reported');
 is(outcome($r), 'write:cs.service write:ma.service open', '... and the disks in use are still protected');
+
+# ... also not one that failed, and that only the setting still knows
+node();
+$fix->($report->());
+reload($_) for 'cs.service', 'ma.service';
+node_files_without_list(uses => ['/mnt/hd1'], mounted => ['/mnt/hd1', '/mnt/hd3']);
+$r = $report->();
+is(outcome($r), 'open', 'without a list, a disk that failed is not taken for one that was taken out');
+node_files_without_list(uses => ['/mnt/hd1', '/mnt/hd3'], mounted => ['/mnt/hd1', '/mnt/hd3']);
+$r = $report->();
+is(outcome($r), 'write:cs.service open', '... and with a new disk, the setting is written again');
+($lines) = $fix->($r);
+is($lines->[1], '  the service now needs: /mnt/hd1 /mnt/hd2 /mnt/hd3', '... with the disk that failed');
+
+# several servers in one service have one setting
+sub both {
+    my (%more) = @_;
+    node(mounted => ['/mnt/hd1', '/mnt/hd2', '/mnt/md'], list => ['/mnt/hd1', '/mnt/hd2'], uses => ['/mnt/hd1', '/mnt/hd2']);
+    for my $dir (glob("$tmp/proc/*")) {
+        write_file("$dir/cgroup", "0::/system.slice/both.service\n");
+        symlink('/mnt/md/metadata.lock', "$dir/fd/9") if readlink("$dir/exe") =~ m/master/;
+    }
+    unit('both.service', Before => 'shutdown.target', After => 'network.target', LoadState => 'loaded', %more);
+    unit_files('both.service', "# /etc/systemd/system/both.service\n[Unit]\n");
+}
+my $BOTH = 'chunkserver and master (both.service)';
+both();
+$r = $report->();
+is_deeply([map { $_->[1] } $r->{lines}->@*], ["$BOTH: $ORDER", map { "$BOTH: $_ $DISK" } qw(/mnt/hd1 /mnt/hd2 /mnt/md)], 'servers of one service are reported together');
+is(outcome($r), 'write:both.service', '... and corrected with one file');
+($lines) = $fix->($r);
+is_deeply($lines, ["wrote $tmp/units/both.service.d/pve-leilfs.conf", '  the service now needs: /mnt/hd1 /mnt/hd2 /mnt/md', 'The next shutdown of this node uses the new order.'], '... that has the disks of all of them');
+reload('both.service');
+$r = $report->();
+is_deeply([map { "$_->[0] $_->[1]" } $r->{lines}->@*], ["ok $BOTH: $OK"], 'the next run finds nothing');
+is(outcome($r), '', '... and changes nothing');
+both(RequiresMountsFor => '/mnt/md');
+unlike(join("\n", map { $_->[1] } $report->()->{lines}->@*), qr/RequiresMountsFor/, 'a service may need the disk of its master');
+both(RequiresMountsFor => '/mnt/md /mnt/hd2');
+like(join("\n", map { $_->[1] } $report->()->{lines}->@*), qr/RequiresMountsFor stops all of it when \/mnt\/hd2 fails/, '... but not one disk of its chunkserver');
+
+# two chunkservers in one service, each with a list of its own
+node(mounted => ['/mnt/hd1', '/mnt/hd2', '/mnt/hd3'], list => ['/mnt/hd1'], uses => ['/mnt/hd1']);
+{
+    my $dir = process('/usr/bin/leil-chunkserver', '0::/system.slice/cs.service', '/mnt/hd2/.lock');
+    write_file("$dir/cmdline", join("\0", '/usr/bin/leil-chunkserver', "-c$tmp/etc/cs2.cfg", ''));
+    write_file("$tmp/etc/cs2.cfg", "HDD_CONF_FILENAME = $tmp/etc/cs2.hdd\n");
+    write_file("$tmp/etc/cs2.hdd", "/mnt/hd2\n/mnt/hd3\n");
+    ($lines) = $fix->($report->());
+    is($lines->[1], '  the service now needs: /mnt/hd1 /mnt/hd2 /mnt/hd3', 'the lists of two chunkservers in one service are joined');
+    unlink("$tmp/etc/cs2.hdd");
+    is($report->()->{open}, 1, '... and if one cannot be read, that is said');
+}
 
 # disks of the network, and services after remote-fs.target
 for my $case (

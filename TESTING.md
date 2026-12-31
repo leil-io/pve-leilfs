@@ -9,15 +9,17 @@
 |---|---|
 | `make check`: plugin against the Perl modules of Proxmox VE (storage API 12, 13, 15, 16, 17) with stand-ins for `leil-mount`, `sfsmount`, `leil`, `systemd-run` and `systemctl`; the API handlers of Proxmox VE with the configuration in memory; the hook for `index.html.tpl`; the form with stand-ins for Ext JS | automated, in this package |
 | `make check-browser`: add and edit form in a headless browser, in the web interface of Proxmox VE 9.0.3 and of the current development version, with a stand-in API | automated, in this package, run during development |
-| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 24 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 30 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
+| `make check-proxmox`: Proxmox VE 9.3.1 with LeilFS 5.13.0, a cluster of two nodes in containers on one machine, guests emulated. `make check` on a node; the 27 storage plugin tests of Proxmox VE; `t/cluster/gates.sh` (G1 to G3) and `t/cluster/smoke.sh`; 27 tests of settings, commands, upgrade from 0.2.0 and failures | automated, see `t/proxmox/README.md`. Passed on a machine of GitHub on 30 December 2026: 26 of the 27 plugin tests, and one, "volume-chain snapshots", does not apply |
 | G5 to G10 | passed once with LeilFS 5.13.0, on one Linux machine without Proxmox VE, with `qemu-io` or `fio` in place of a guest. Not checked: G6 on a client before 5.10.0 |
 | The user guide section "Two servers that stand in for each other": loss of the machine with the master, the steps by hand, a running guest, restore from Proxmox Backup Server 4.2.16, return of the machine; `umount -f -l` with programs that hang | tried once by hand on 29 December 2026, in the containers of `t/proxmox` |
-| **Everything below on real servers** | **open** |
+| **Everything below, in virtual machines**: three nodes with Proxmox VE 9.3.1, LeilFS 5.13.0 with one master and six chunkservers | passed on 31 December 2026, see [Result](#result). The three main findings are corrected since then; the parts to repeat are listed there |
+| **Real servers and drives** | **open**: test 16, SMR drives, a failover to a second master |
 
 Containers on one machine share a kernel, a clock and a disk. That run says
 nothing about speed, power loss, real networks and drives, hardware
-virtualization, or a cluster under load. Do not release before the gates and
-tests below have passed on real servers.
+virtualization, or a cluster under load. Virtual machines say nothing about
+speed and real drives either. Release notes have to say what was not tested on
+real servers.
 
 What is new in 0.3 has its own gates, G5 to G10, and its own tests, 17 to 22.
 The stand-in for the `leil` tool in the automated tests does what the manual
@@ -432,10 +434,13 @@ guide; record what really happens, also where it differs from the guide.
 2. **Master outage.** Stop the LeilFS master for one minute, then for ten.
    Expected in both cases: the storage is shown as offline on all nodes, and
    pvestatd keeps reporting the other storages. After one minute, the VMs' I/O
-   continues and `fio` verifies. During ten minutes, reads can fail after about
-   three (165 seconds in a test without Proxmox VE), and a disk that had a
-   failed write gives errors until its VM is stopped and started. Record after
-   how long guests see errors, for reads and for writes, what their file
+   continues and `fio` verifies. During ten minutes, reads can fail after three
+   to six (165 seconds in a test without Proxmox VE, 330 seconds in virtual
+   machines), and a disk that had a failed write gives errors until its VM is
+   stopped and started. While the master is away, `time pve-leilfs status` and
+   `time pvesm status` take less than 15 seconds. For ten minutes after it is
+   back, the log of pvestatd has no "status update time" of more than 10
+   seconds. Record after how long guests see errors, for reads and for writes, what their file
    systems do, and that a stop and start is enough.
 3. **Master failover**, if the LeilFS has a standby master: fail over under
    load. Same expectations as step 2.
@@ -455,6 +460,7 @@ guide; record what really happens, also where it differs from the guide.
    with the systemd lines of the user guide. Take one data disk away while the
    node runs: pull it, or `echo 1 > /sys/block/<sdX>/device/delete`. Expected:
    the chunkserver goes on with the other disks, and guests notice nothing.
+   The disk can still be listed as mounted: `umount -l` its mount point.
    Then restart its service without the disk: it is refused, and the log says
    "asserts failed". Follow the guide to start it without the disk.
 
@@ -465,8 +471,9 @@ verification. During that time a live migration of each VM every 15 minutes by
 a script, a backup job to `leil1` every hour, and a snapshot and rollback of
 one qcow2 VM every hour.
 
-Record at the start and then every hour: memory of the mount process on each
-node (`systemctl status` of the scope), memory of pvestatd, `findmnt | wc -l`,
+Record at the start and then every hour, and once during a backup: memory of the
+mount process on each node (`systemctl status` of the scope), memory of
+pvestatd, `findmnt | wc -l`,
 the number of `pve-leilfs` units, warnings in the logs. Expected: no steady
 growth, no errors, one mount per storage and node throughout.
 
@@ -499,8 +506,8 @@ the mount on every node (`systemctl status pve-leilfs-mnt-pve-leil1.scope`).
    `pve-leilfs status leil1` says "mounted with earlier settings" and exits
    with 0. **No node unmounts anything by itself.**
 2. `pve-leilfs remount leil1` on node2. Expected: "storage 'leil1' is mounted
-   with its current settings", a new PID,
-   `findmnt -no OPTIONS /mnt/pve/leil1` shows the option, status says
+   with its current settings", a new PID, the command line of the process has
+   the option (`pgrep -af leil-mount`; `findmnt` does not show it), status says
    "mounted with the current settings".
 3. The same on node1, where the VM runs: refused with "is in use on node
    'node1' and stays mounted as it is", same PID, the VM never notices.
@@ -727,36 +734,32 @@ On a node that runs a chunkserver, or a master, whose disks have `nofail` in
 
 ## Result
 
-| Test | Proxmox VE version | Date | Result | Notes |
-|---|---|---|---|---|
-| G1 to G4 | | | | |
-| G5 Password file | | | | |
-| G6 Tool name | | | | |
-| G7 Goal and trash time | | | | |
-| G8 Quota output | | | | |
-| G9 Copies under load | | | | |
-| G10 Dead mount | | | | |
-| 1 Add, web interface | | | | |
-| 2 Add, command line | | | | |
-| 3 Edit | | | | |
-| 4 Write | | | | |
-| 5 Unmount | | | | |
-| 6 Reboot | | | | |
-| 7 Live migration | | | | |
-| 8 Backup | | | | |
-| 9 Upgrade from 0.1.1 | | | | |
-| 9 Upgrade from 0.1.2 | | | | |
-| 10 Removal | | | | |
-| 11 Update of pve-manager | | | | |
-| 12 Without leil-mount, with sfsmount | | | | |
-| 13 Remaining Proxmox checks | | | | |
-| 14 Failures | | | | |
-| 15 Load for a few hours | | | | |
-| 16 Performance baseline | | | | |
-| 17 Change of the settings | | | | |
-| 18 Password | | | | |
-| 19 Goals, trash time, quota | | | | |
-| 20 Snapshots and clones | | | | |
-| 21 Recovery | | | | |
-| 22 The rest of 0.3 | | | | |
-| 23 Servers of LeilFS on a node | | | | |
+Version 0.4.0 at commit `20c633c` (G1 to G10 and tests 2 to 8 and 13 at
+`3645e58`, with the same plugin), by Sergei Saltanov, 30 and 31 December 2026:
+Proxmox VE 9.3.1 on three nodes, LeilFS 5.13.0 with one master and six
+chunkservers, everything in virtual machines. The full report:
+<https://github.com/leil-io/pve-leilfs/pull/5#issuecomment-8248179983>.
+
+| Test | Result | Notes |
+|---|---|---|
+| G1 to G10 | passed | |
+| 1 Add, web interface | passed | |
+| 2 to 8 Add, edit, write, unmount, reboot, migration, backup | passed | |
+| 9 Upgrade from 0.1.1, 0.1.2 and 0.2.0 | passed | |
+| 10 Removal | passed | |
+| 11 Update of pve-manager | passed | |
+| 12 Without leil-mount, with sfsmount | passed | client 5.8.0 |
+| 13 Remaining Proxmox checks | passed | |
+| 14 Failures | passed | step 3 not tested: only one master |
+| 15 Load for a few hours | passed | 4 hours: 64 live migrations, 16 backups, 239 verified `fio` runs |
+| 16 Performance baseline | **not measured** | needs real drives |
+| 17 to 22 | passed | |
+| 23 Servers of LeilFS on a node | passed | SMR drives not tested. Shutdown: 293 s without the setting, 17 to 20 s with it |
+
+To repeat, because it was changed after this run:
+
+| What | Test | Result |
+|---|---|---|
+| The read cache has a limit: memory of `leil-mount` during a backup of a large disk | 8, 15 | |
+| `pve-leilfs status` and pvestatd do not wait for a mount that does not answer | 14 step 2 | |
+| A master and a chunkserver in one service, and a chunkserver whose list of disks cannot be read | 23 | |

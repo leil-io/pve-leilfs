@@ -9,6 +9,16 @@ libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
     and does not change a server whose disks come over the network, for
     which this order is not possible.
   * "pve-leilfs" has to be run as root, and says so.
+  * Limit the read cache of leil-mount to 10 % of the memory of the node, if
+    the mount options have no other limit. Without one it can take 60 %, for
+    each storage. On a node that ran out of memory, the kernel ended
+    leil-mount, and all guests lost their disks. For a storage that is
+    mounted, this takes effect with its next mount.
+  * Do not wait for a mount that does not answer. pvestatd, "pvesm status"
+    and "pve-leilfs status" could hang while the master was away and for up
+    to a minute after it was back, or for as long as it hung.
+  * "pve-leilfs status" says when the password of the master is among the
+    mount options.
   * Stop Proxmox Backup Server, if it runs on the node, before a LeilFS
     storage is unmounted. It keeps files of its datastores open. For a
     storage that is mounted, this takes effect with its next mount.

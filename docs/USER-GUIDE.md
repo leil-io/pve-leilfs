@@ -188,10 +188,13 @@ Four things differ from qcow2 snapshots:
   the backup of a container in snapshot mode. Above its quota, LeilFS would
   refuse the writes of your guests. Plan the quota with room for them.
 
-This is new in 0.3. It was tried with LeilFS 5.13.0 on one test machine, not
-yet with guests on a Proxmox VE cluster. Until Leil Storage has released it as
-tested, use it where a broken snapshot would cost you little, and keep backups
-as you would anyway.
+A VM with a TPM has a small disk for its state, which is always raw. It can
+only have snapshots with the setting on, also if its other disks are qcow2.
+
+This is new in 0.3. It passed our tests with LeilFS 5.13.0 on a Proxmox VE
+cluster of virtual machines, not yet on real servers and drives. Until Leil
+Storage has released it as tested, use it where a broken snapshot would cost
+you little, and keep backups as you would anyway.
 
 **Cache mode.** Leave the disk's cache setting at its default first. If a VM
 does not start, or its disk is slow, with the default, try "Write back" and
@@ -221,6 +224,21 @@ should be treated differently:
 | `leil-vm` | `/pve/vm` | Disk image, Container | Guest disks |
 | `leil-backup` | `/pve/backup` | Backup | Its own retention, and LeilFS properties for backups |
 | `leil-iso` | `/pve/iso` | ISO image, Container template | Could be shared by several clusters, read-mostly |
+
+<a id="memory"></a>
+**Memory of the nodes.** On every node, each LeilFS storage has a process
+`leil-mount`, which keeps data that was just read in memory. By itself it can
+take 60 % of the memory of the node for that, for example during a backup. If
+the memory runs out, the kernel can end the process, and all guests of the node
+lose their disks from this storage. So the plugin sets a limit of 10 %.
+
+- Leave memory free on each node, for every LeilFS storage: 10 % of the memory
+  of the node, and about 1 GB on top. On test nodes with 8 GB, `leil-mount`
+  took up to 1.6 GB with the limit, and 2.5 to 3.1 GB without it.
+- To set another limit, for example on nodes with a lot of memory, use the
+  mount option `readcachemaxsizepercentage=5`. The number is the percentage.
+- A storage that was mounted before you installed version 0.4 gets the limit
+  with its next mount: after a reboot, or with `pve-leilfs remount leil1`.
 
 <a id="servers-on-nodes"></a>
 **LeilFS servers on a Proxmox VE node.** The master and the chunkservers can
@@ -303,7 +321,9 @@ file and does not run. LeilFS makes the missing copies again from the other
 servers, if the goal allows it.
 
 A disk that fails while the chunkserver runs does not stop it: it goes on with
-the others. Do not use `RequiresMountsFor` in place of these lines. It would
+the others. The dead disk stays in the list of mounts, and `pve-leilfs servers`
+cannot see that it is dead. Unmount it (`umount -l /mnt/hdd1`) before you
+restart the chunkserver. Do not use `RequiresMountsFor` in place of these lines. It would
 stop the whole chunkserver together with one disk. `pve-leilfs servers` warns
 if a service has it.
 
@@ -343,6 +363,8 @@ created afterwards.** Disks, backups and images that exist keep what they
 have. To change those too, run for example
 `leil setgoal -r ec_4_2 /mnt/pve/leil1/dump` on one node, at a quiet time:
 LeilFS then rewrites the data of every file below that folder.
+
+Removing the setting changes nothing on LeilFS: the folders keep their goal.
 
 Do not set another goal by hand on the folder of one guest. After the next
 reboot of any node, the folder has the goal of the storage again.
@@ -387,6 +409,11 @@ Do not raise `sfsdirentrycacheto` for a storage with guest disks: another node
 would then see the result of a rollback later. A few options are refused,
 because the plugin sets them itself or cannot work with them; the README lists
 them.
+
+Try an option on one node first: `pve-leilfs remount leil1` on a node without
+guests. Proxmox VE does not know which options your LeilFS client has. With one
+that the client does not know, LeilFS does not mount, and every node would lose
+the storage with its next mount, for example after a reboot.
 
 Do not copy a line from `/etc/fstab` into this field. Words such as `nofail`,
 `defaults`, `noauto` or `_netdev` are only for that file. LeilFS does not mount
@@ -495,7 +522,9 @@ another copy of important backups outside of this LeilFS.
 ### Change what the storage may hold, or which nodes use it
 
 Datacenter > Storage, select the storage, **Edit**. These changes take effect
-at once.
+at once. A node that may no longer use the storage does not offer it anymore,
+but keeps it mounted until it reboots, or until you run
+`umount /mnt/pve/leil1` there.
 
 ![Editing a LeilFS storage](images/edit-form.png)
 
@@ -590,6 +619,12 @@ were in. If space does not come back after you removed a disk or a backup,
 that is why. `leil gettrashtime /mnt/pve/leil1/images` shows the time in
 seconds for disks, the same with `/mnt/pve/leil1/dump` for backups.
 
+Deleted snapshots go to the trash too. If you make many, or many backups, they
+can fill the disks of LeilFS. Set a shorter **Trash Time** for the storage then.
+
+Space that is freed inside a guest does not come back: LeilFS keeps the size of
+a disk after `fstrim` in the guest, also with "Discard" on.
+
 ## 8. When something is wrong
 
 Start with the node where the problem shows:
@@ -607,14 +642,17 @@ A line of `pve-leilfs status` that starts with `FAIL` names the problem, and
 | Log says `unable to mount storage 'leil1' on ...` followed by text of `leil-mount` | `leil-mount` refused. | The text says why: often the export on the master does not allow this node or this folder. |
 | Log says `... is not valid` or `the mount option '...' is not allowed` | A setting of the storage is one the plugin does not accept. | Correct it: Edit in the web interface, or `pvesm set`. |
 | Storage inactive after a reboot, log says `'nofail' is an option for /etc/fstab` (or another word) | An earlier version of the plugin accepted the word. LeilFS does not mount with it. | Take it out: `pvesm set leil1 --delete lfsoptions`, or with `--lfsoptions <the other options>` if there are more. The storage is mounted within about 10 seconds. |
-| Guests on one node report I/O errors, and the log says `the process of the mount on ... was gone ("Transport endpoint is not connected"), mounting the storage again` | The mount process on this node died. The plugin has mounted the storage again, but guests that were running still hold the dead files. | Stop and start those guests (a reboot from inside the guest is not enough). New guests can start right away. Keep the log of the node for Leil Storage: `journalctl -b > node.log`. |
-| Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options. The node keeps its mount with the earlier ones. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
+| Guests on one node report I/O errors, and the log says `the process of the mount on ... was gone ("Transport endpoint is not connected"), mounting the storage again` | The mount process on this node died. The plugin has mounted the storage again, but guests that were running still hold the dead files. Containers too: they are shown as running, without their disks. | Stop and start those guests (a reboot from inside the guest is not enough). Check the log for `Out of memory`: see [Memory of the nodes](#memory). New guests can start right away. Keep the log of the node for Leil Storage: `journalctl -b > node.log`. |
+| Log says `its settings changed since it was mounted on node ...` | You changed master, port, password or mount options, or installed version 0.4, which limits the [memory](#memory) of the mount. The node keeps its mount with the earlier settings. | Nothing is wrong. When it suits: migrate the guests away and run `pve-leilfs remount leil1` on that node. |
 | Editing a storage is refused with `the mount option 'sfspassword' is not accepted` | The storage has the password of the master among its mount options, from an earlier version. | Enter the password in the field Password and remove it from Mount Options, both before you save. On the command line: `pvesm set leil1 --password --lfsoptions <the other options>`. |
 | Log says `goal or trash time not set, new files get the ones of LeilFS` | LeilFS refused the goal or the trash time. The storage works, with the protection LeilFS gives by default. | The message ends with the reason. Usually the goal does not exist on the master, or the export does not allow it. Correct the goal; the node tries again within a minute. |
 | The storage shows the size of the whole LeilFS though "Size from Quota" is on | The folder has no quota, or the node could not read it. | `pve-leilfs status leil1` says which. How to set one: [Quota](#quota). |
 | Taking a snapshot says `has snapshots of raw images switched off` | The guest has a raw disk and the storage does not have "Snapshots of Raw Images" on. | Switch it on, or use qcow2 disks for guests that need snapshots. |
 | A snapshot, a clone or a container backup says `the quota of the folder has no room for a copy` | The copy counts with its full size, and the folder would be over its quota. Your guests could not write anymore. | Remove old snapshots, or raise the quota. For the backup of a container, choose the mode "Suspend". |
 | Log says `the LeilFS tool 'leil' is not installed on node ...` | A setting of the storage needs the `leil` tool of the LeilFS client. | Install a current LeilFS client on that node. |
+| Storage inactive, log says `the mount on ... does not answer` | The master takes connections, but does not answer yet, for example shortly after it was started. | Usually it is over within a minute. If not, look at the master. |
+| Log says `unable to mount storage ...` with `error in fuse_session_new` | One of the mount options is not known to the LeilFS client of this node. | Take out the option you added last: `pvesm set leil1 --lfsoptions <the other options>`, or `--delete lfsoptions`. |
+| Log says `leil-mount does not know the option 'readcachemaxsizepercentage=10'` | The LeilFS client is old. The storage works, but the memory of its process has no limit. | Install a current LeilFS client, then `pve-leilfs remount leil1`. See [Memory of the nodes](#memory). |
 | Commands such as `ls` or `df` hang, and cannot be ended | The master is away, or the node cannot reach it. Programs wait until it answers. | They continue when it is back. If it stays away, stop the guests that use the storage, then run `umount -f -l /mnt/pve/leil1`. This ends the waiting programs with an error. The node mounts the storage again when the master answers. |
 | Log says `the process of an earlier mount is still running` | The storage was unmounted, but its process did not exit. | If no guest uses the old mount anymore: `systemctl stop '<the unit named in the message>'`. |
 | On shutdown, the console says `target is busy` or `Failed unmounting` for a disk of a chunkserver, or the shutdown hangs | Servers of LeilFS run on this node and are stopped before the guests. | `pve-leilfs servers --fix`, see [LeilFS servers on a Proxmox VE node](#servers-on-nodes). |
@@ -636,7 +674,7 @@ the default mount options:
 
 - **A short outage**, such as a restart of the master: guests pause, and go on
   by themselves when it is back.
-- **After about three minutes**, reads can fail. The guest then sees disk
+- **After three to six minutes**, reads can fail. The guest then sees disk
   errors, and may make its file system read-only.
 - **Writes** wait much longer, by calculation more than an hour. But a disk
   that had a failed write keeps giving errors when the master is back, until
@@ -648,7 +686,8 @@ the storage: disk errors in their logs, file systems that became read-only.
 reboot from inside the guest is not enough, because the node keeps the disk
 open.
 
-These times come from one test machine without Proxmox VE. The disk timeout of
-the guest itself can end the wait earlier. Test 14 in TESTING.md measures it on
-a cluster. The mount option `sfsioretries` sets how often the client tries
-again: with a higher number, guests wait longer.
+These times come from two tests: the first read failed after 165 seconds on one
+machine without Proxmox VE, and after 330 seconds on a cluster of virtual
+machines. The disk timeout of the guest itself can end the wait earlier. The
+mount option `sfsioretries` sets how often the client tries again: with a higher
+number, guests wait longer.

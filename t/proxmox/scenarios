@@ -13,7 +13,7 @@ S=${LEILFS_TEST_STORAGE:-leil1}
 ONLY=${1:-}
 count=0
 failed=0
-trap 'compose start leil-master chunkserver1 chunkserver2 chunkserver3 >/dev/null 2>&1' EXIT
+trap 'compose unpause leil-master >/dev/null 2>&1; compose start leil-master chunkserver1 chunkserver2 chunkserver3 >/dev/null 2>&1' EXIT
 
 compose() {
     docker compose -f "$here/compose.yml" ${LEILFS_TEST_COMPOSE:+-f "$LEILFS_TEST_COMPOSE"} "$@"
@@ -425,6 +425,54 @@ END
     wait_active 120 || return 1
     return "$status"
 }
+# A frozen master still takes connections, so the storage looks online, but the
+# mount does not answer. For some time after an outage, it is the same.
+t_master_frozen() {
+    local status=0
+    sh_on_node <<<'pvesm set "$S" --lfsgoal 2; sleep 12; date +%s > /tmp/before-freeze'
+    compose pause leil-master >/dev/null 2>&1
+    # a command that waits for the mount would otherwise wait forever, and this test too
+    (sleep 100; compose unpause leil-master) >/dev/null 2>&1 &
+    local thaw=$!
+    sh_on_node <<'END' || status=$?
+# in a pipe: what the command leaves behind must not keep that open either
+run() { local start=$SECONDS; timeout -s KILL 60 "$@" 2>&1 | cat > /tmp/frozen || true; took=$((SECONDS - start)); echo "$*: ${took}s"; cat /tmp/frozen; [ "$took" -lt 15 ]; }
+run pvesm status; grep -qE "^$S .* inactive " /tmp/frozen; grep -qE '^local .* active ' /tmp/frozen
+run pve-leilfs status "$S"; grep -q 'FAIL  the mount does not answer' /tmp/frozen
+grep -q 'INFO  goal, trash time and quota cannot be checked' /tmp/frozen
+sleep 25
+waiting=$(ps -eo stat,comm,args | grep -c '^D.*pvestatd' || true); echo "children of pvestatd that wait: $waiting"; [ "$waiting" -le 1 ]
+END
+    kill "$thaw" 2>/dev/null
+    compose unpause leil-master >/dev/null 2>&1
+    wait_active 120 || return 1
+    sh_on_node <<'END' || status=1
+pvesm set "$S" --delete lfsgoal
+if journalctl -u pvestatd --no-pager --since "@$(cat /tmp/before-freeze)" | grep -E 'status update time \([1-9][0-9]+\.'; then echo 'pvestatd did not go on'; exit 1; fi
+for _ in $(seq 15); do ps -eo stat,args | grep -E '^[DZ].*(pvestatd|pvesm|pve-leilfs)' > /tmp/left || exit 0; sleep 2; done
+echo 'left behind:'; cat /tmp/left; exit 1
+END
+    return "$status"
+}
+# Without a limit, the read cache takes up to 60 % of the memory of the node.
+t_read_cache() {
+    sh_on_node <<'END'
+F=$M/images/800/cache.raw; mkdir -p "${F%/*}"; dd if=/dev/zero of="$F" bs=4M count=500 conv=fsync status=none
+total=$(awk '/^MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+pid() { pgrep -f "leil-mount .*$M\$" | head -1; }
+tr '\0' ' ' < "/proc/$(pid)/cmdline" | grep -q -- '-o readcachemaxsizepercentage=10 '
+peak=0
+for i in $(seq 0 9); do dd if="$F" of=/dev/null bs=1M skip=$((i * 200)) count=400 status=none & done
+while [ "$(jobs -r | wc -l)" -gt 0 ]; do now=$(awk '/VmRSS/ {print int($2 / 1024)}' "/proc/$(pid)/status"); [ "$now" -le "$peak" ] || peak=$now; sleep 0.1; done
+rm -rf "${F%/*}"
+echo "leil-mount: at most $peak MB, the node has $total MB"
+[ "$peak" -lt $((total * 10 / 100 + 1200)) ]
+# the storage can have a limit of its own
+pvesm set "$S" --lfsoptions readcachemaxsizepercentage=5; pve-leilfs remount "$S" >/dev/null
+tr '\0' ' ' < "/proc/$(pid)/cmdline" | grep -o 'readcachemaxsizepercentage=[0-9]*' | paste -sd, | grep -qx 'readcachemaxsizepercentage=5'
+pvesm set "$S" --delete lfsoptions; pve-leilfs remount "$S" >/dev/null
+END
+}
 # Servers of LeilFS on node2 itself, with one disk, and without any settings.
 own_servers() {
     NODE=node2 sh_on_node <<'END'
@@ -555,6 +603,44 @@ pvesm remove own >/dev/null 2>&1; umount /mnt/pve/own 2>/dev/null; systemctl dis
 END
     return "$status"
 }
+t_one_service() {
+    own_servers || return 1
+    NODE=node2 sh_on_node <<'END' || return 1
+systemctl disable --now test-chunkserver test-master 2>/dev/null
+truncate -s 300M /srv/diskm; mkfs.ext4 -qF /srv/diskm; mkdir -p /mnt/meta
+echo '/srv/diskm /mnt/meta ext4 loop,nofail 0 0' >> /etc/fstab; systemctl daemon-reload; mount /mnt/meta
+cp -a /var/lib/leil-m/. /mnt/meta/; sed 's|/var/lib/leil-m|/mnt/meta|' /etc/leil/master > /etc/leil/master-both
+sed -i 's|^HDD_CONF_FILENAME.*|HDD_CONF_FILENAME = /etc/leil/hdd # the disks|' /etc/leil/chunkserver
+{ printf '[Unit]\nAfter=network-online.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\n'
+  for n in 'master -c /etc/leil/master-both' 'chunkserver -c /etc/leil/chunkserver'; do echo "ExecStart=/usr/bin/leil-$n start"; done
+  for n in 'chunkserver -c /etc/leil/chunkserver' 'master -c /etc/leil/master-both'; do echo "ExecStop=/usr/bin/leil-$n stop"; done
+  printf '[Install]\nWantedBy=multi-user.target\n'; } > /etc/systemd/system/test-both.service
+rm -rf /etc/systemd/system/test-both.service.d; systemctl daemon-reload; systemctl enable --now test-both 2>/dev/null; sleep 5
+file=/etc/systemd/system/test-both.service.d/pve-leilfs.conf
+pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
+grep -qx 'WantsMountsFor=/mnt/hdd1 /mnt/meta' $file || { cat /tmp/servers $file; exit 1; }
+# the next run has nothing to change
+pve-leilfs servers --fix > /tmp/servers || { cat /tmp/servers; exit 1; }
+grep -qx 'nothing to change' /tmp/servers || { cat /tmp/servers; exit 1; }
+END
+    restart_node2
+    local status=0
+    NODE=node2 wait_active 180 || status=1
+    NODE=node2 sh_on_node <<<"$SHUTDOWN_LOG"'
+for i in $(seq 30); do systemctl -q is-active test-both && break; sleep 2; done
+for unit in test-both mnt-hdd1.mount mnt-meta.mount; do systemctl -q is-active $unit || { echo "$unit is not active"; exit 1; }; done
+pve-leilfs servers > /tmp/servers || { cat /tmp/servers; exit 1; }
+scope=$(line "Stopped pve-leilfs-mnt-pve-leil1.scope"); server=$(line "Stopping test-both.service")
+disk=$(line "Unmounting mnt-hdd1.mount"); meta=$(line "Unmounting mnt-meta.mount")
+echo "lines of the log: storage $scope, servers $server, disk $disk, metadata $meta"
+[ "$scope" -lt "$server" ] && [ "$server" -lt "$disk" ] && [ "$server" -lt "$meta" ]
+' || status=1
+    NODE=node2 sh_on_node <<'END'
+set +e
+systemctl disable --now test-both 2>/dev/null; rm -rf /etc/systemd/system/test-both.service*; umount /mnt/meta; sed -i '/diskm/d' /etc/fstab; systemctl daemon-reload; true
+END
+    return "$status"
+}
 
 clean_up
 check "password: a wrong one is refused, the right one is not shown" t_password
@@ -572,14 +658,17 @@ check "upgrade of the package under a running guest" t_upgrade
 check "package removed and installed again" t_reinstall
 check "a restart of the Proxmox VE services keeps the mount" t_services
 check "remount: refused under a guest, then done with new options" t_remount
+check "the read cache of the mount has a limit" t_read_cache
 check "a dead mount is replaced" t_dead_mount
 check "a removed storage is unmounted" t_removed
 check "one chunkserver lost while writing and reading" t_chunkserver_lost
 check "... with erasure coding" t_erasure_coding
 check "master away for 45 seconds while writing and reading" t_master_restart
 check "master away: only this storage is offline, status is quick" t_master_offline
+check "master frozen: commands and pvestatd do not wait for it" t_master_frozen
 check "a node is killed: what it synced is on the other one" t_node_killed
 check "shutdown and start of a node with its own LeilFS servers" t_shutdown_order
 check "... with disks that are missing, removed, or come over the network" t_server_disks
+check "... with a master and a chunkserver in one service" t_one_service
 echo "1..$count"
 ((failed == 0)) || { echo "# $failed of $count failed"; exit 1; }
