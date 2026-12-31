@@ -627,7 +627,7 @@ END
 # storage is unmounted at that moment, they are left in the mount point.
 t_left_folders() {
     sh_on_node <<'END'
-trap 'set +e; rm -rf "$M/images/123"; systemctl start pvestatd' EXIT
+trap 'set +e; touch /tmp/stop; wait; rm -rf /tmp/stop "$M/images/123"; systemctl start pvestatd; pvesm status >/dev/null 2>&1' EXIT
 systemctl stop pvestatd; umount "$M"; mkdir -p "$M"/{images,dump,private,template/iso,template/cache}
 pvesm status --storage "$S" | grep -q ' active ' || { ls -R "$M"; echo 'empty folders stop the mount'; exit 1; }
 umount "$M"; mkdir -p "$M/images/123" "$M/dump"; echo data > "$M/images/123/file"
@@ -638,10 +638,11 @@ rm -rf "$M/images/123" /tmp/stop
 for w in 1 2 3 4; do perl -MPVE::Storage -e 'open(STDERR, ">", "/dev/null"); while (!-e "/tmp/stop") { eval { PVE::Storage::activate_storage(PVE::Storage::config(), $ARGV[0]) }; select(undef, undef, undef, 0.01) }' "$S" & done
 for i in $(seq 12); do
     for n in $(seq 100); do mountpoint -q "$M" && break; sleep 0.1; done
-    mountpoint -q "$M" || { touch /tmp/stop; echo "round $i: not mounted again, in the folder: $(ls "$M" | paste -sd' ')"; exit 1; }
+    mountpoint -q "$M" || { echo "round $i: not mounted again, in the folder: $(ls "$M" | paste -sd' ')"; exit 1; }
     sleep "0.$((RANDOM % 5))"; umount "$M" 2>/dev/null || true
 done
-touch /tmp/stop; wait; rm /tmp/stop
+touch /tmp/stop; wait
+pvesm status --storage "$S" | grep -q ' active '
 END
 }
 
@@ -649,7 +650,7 @@ END
 # mount point only.
 t_old_mount() {
     sh_on_node <<'END'
-trap 'set +e; pve-leilfs remount "$S" >/dev/null 2>&1' EXIT
+trap 'set +e; pve-leilfs remount "$S" >/dev/null 2>&1; systemctl start pvestatd' EXIT
 mapfile -d '' -t args < "/proc/$(pgrep -f "leil-mount .*$M\$" | head -1)/cmdline"
 old=(); for arg in "${args[@]}"; do case $arg in readcachemaxsizepercentage=*) unset 'old[-1]';; *) old+=("$arg");; esac; done
 pid=$(pgrep -f "leil-mount .*$M\$" | head -1); systemctl stop pvestatd; umount "$M"
