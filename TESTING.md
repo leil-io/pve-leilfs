@@ -405,8 +405,8 @@ guide, in addition to what tests 1 to 8 cover. All on `leil1`.
    test 4 on each.
 4. **Discard.** A disk with "Discard" on: write 2 GiB in the guest, delete it,
    `fstrim`. Record whether the space of the image file on LeilFS shrinks
-   (`du` and `leil dirinfo` on the file), for raw and qcow2. Not shrinking is
-   a finding to document, not a failure.
+   (`du` and `leil dirinfo` on the file), for raw and qcow2. With LeilFS 5.13.0
+   it does not shrink. That is documented in the user guide, not a failure.
 5. **Offline migration.** A stopped VM and a stopped container to another
    node, and back. Expected: no disk is copied.
 6. **Migration under load.** As test 7, with `fio --rw=randwrite` at full

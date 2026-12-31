@@ -48,6 +48,10 @@ replace the tests on a real cluster in [TESTING.md](../../TESTING.md).
 Known differences:
 
 - "volume-chain snapshots" is not tested: the plugin has snapshots of its own.
+- "discard (TRIM)" says nothing here, whether it passes or fails. It looks at the
+  space used on the whole storage, which also changes for other reasons. LeilFS
+  5.13.0 cannot free a part of a file (`fallocate -p` is refused), so discard in
+  a guest frees no space.
 - On one machine, which has an old layout of cgroups (version 1), Proxmox VE
   could not read the state of a container inside of a container. "container
   rootdir" then fails at "CT is running", for every storage type. The scenario
