@@ -915,6 +915,25 @@ my sub if_not_mounting {
     return 1;
 }
 
+# activate_storage() of Proxmox VE makes the folders for the content. If the
+# storage is unmounted at that moment, they end up in the mount point itself, and
+# leil-mount does not mount over them: the storage would stay offline until
+# somebody removes them. rmdir() only takes away what is empty.
+my sub remove_left_folders {
+    my ($class, $scfg, $path) = @_;
+
+    for my $vtype (sort keys plugindata()->{content}->[0]->%*) {
+        my $dir = eval { $class->get_subdir($scfg, $vtype) } // next;
+        next if $dir =~ m!/\.\.(?:/|\z)!;
+        while (index($dir, "$path/") == 0) {
+            rmdir($dir) or $!{ENOENT} or last;
+            $dir = File::Basename::dirname($dir);
+        }
+    }
+
+    return;
+}
+
 # Mounts the storage, which is not mounted. The caller holds the lock of the
 # mount point.
 my $MOUNT_WHILE_LOCKED = sub {
@@ -937,6 +956,8 @@ my $MOUNT_WHILE_LOCKED = sub {
 
     eval { wait_for_scope_exit($path) };
     die "unable to mount storage '$storeid' on '$path': $@" if $@;
+
+    remove_left_folders($class, $scfg, $path);
 
     my @output;
     my $collect = sub { push @output, $_[0] if $_[0] =~ m/\S/; };

@@ -18,6 +18,10 @@ libpve-storage-custom-leilfs-perl (0.4.0) trixie; urgency=medium
   * Do not wait for a mount that does not answer. pvestatd, "pvesm status"
     and "pve-leilfs status" could hang while the master was away and for up
     to a minute after it was back, or for as long as it hung.
+  * Remove the empty folders for the content from the mount point before
+    mounting. If a storage was unmounted in the moment in which a Proxmox VE
+    service activated it, they were left there on the local disk, and the
+    storage stayed offline until somebody removed them.
   * "pve-leilfs status" says when the password of the master is among the
     mount options. Setting the password is refused while the option is still
     there: with both, no node could mount the storage again.

@@ -623,6 +623,28 @@ pvesm remove own >/dev/null 2>&1; umount /mnt/pve/own 2>/dev/null; systemctl dis
 END
     return "$status"
 }
+# Proxmox VE makes the folders for the content when it activates a storage. If the
+# storage is unmounted at that moment, they are left in the mount point.
+t_left_folders() {
+    sh_on_node <<'END'
+trap 'set +e; rm -rf "$M/images/123"; systemctl start pvestatd' EXIT
+systemctl stop pvestatd; umount "$M"; mkdir -p "$M"/{images,dump,private,template/iso,template/cache}
+pvesm status --storage "$S" | grep -q ' active ' || { ls -R "$M"; echo 'empty folders stop the mount'; exit 1; }
+umount "$M"; mkdir -p "$M/images/123" "$M/dump"; echo data > "$M/images/123/file"
+! pvesm status --storage "$S" 2>/dev/null | grep -q ' active ' || { echo 'mounted over a file'; exit 1; }
+[ "$(cat "$M/images/123/file")" = data ]
+# four processes activate the storage all the time while it is unmounted
+rm -rf "$M/images/123" /tmp/stop
+for w in 1 2 3 4; do perl -MPVE::Storage -e 'open(STDERR, ">", "/dev/null"); while (!-e "/tmp/stop") { eval { PVE::Storage::activate_storage(PVE::Storage::config(), $ARGV[0]) }; select(undef, undef, undef, 0.01) }' "$S" & done
+for i in $(seq 12); do
+    for n in $(seq 100); do mountpoint -q "$M" && break; sleep 0.1; done
+    mountpoint -q "$M" || { touch /tmp/stop; echo "round $i: not mounted again, in the folder: $(ls "$M" | paste -sd' ')"; exit 1; }
+    sleep "0.$((RANDOM % 5))"; umount "$M" 2>/dev/null || true
+done
+touch /tmp/stop; wait; rm /tmp/stop
+END
+}
+
 # A mount of version 0.2: no limit of the read cache, and a record that has the
 # mount point only.
 t_old_mount() {
@@ -705,6 +727,7 @@ check "package removed and installed again" t_reinstall
 check "a restart of the Proxmox VE services keeps the mount" t_services
 check "remount: refused under a guest, then done with new options" t_remount
 check "the read cache of the mount has a limit" t_read_cache
+check "folders left in the mount point do not keep the storage offline" t_left_folders
 check "a mount of an earlier version is reported: it has no limit" t_old_mount
 check "a dead mount is replaced" t_dead_mount
 check "a removed storage is unmounted" t_removed

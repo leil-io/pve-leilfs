@@ -1730,6 +1730,29 @@ like(join("\n", $report->('changed', $changed)->@*), qr/^warn: it is mounted wit
 $class->deactivate_storage('changed', $changed, {});
 $storage_cfg = '';
 
+# Folders for the content in a mount point where nothing is mounted: a process that
+# found the storage mounted makes them there if it is unmounted at that moment.
+# leil-mount does not mount over them.
+{
+    my $strict = $fake_leil_mount =~ s{^(#!\S+\n)}{$1for path in "\$@"; do :; done; [ "\$1" = --help ] || [ -z "\$(ls -A "\$path")" ] || { echo "mountpoint \$path is not empty" >&2; exit 1; }\n}r;
+    write_file("$tmp/usr-bin/leil-mount", $strict, 0755);
+    my $scfg = settings_of('left', content => { images => 1, iso => 1, vztmpl => 1, backup => 1 }, 'content-dirs' => { backup => 'my/backups' });
+    my $dir = "$tmp/mnt/left";
+    make_path(map { "$dir/$_" } qw(images template/iso template/cache my/backups));
+    ok(eval { $class->activate_storage('left', $scfg, {}); 1 }, 'empty folders for the content do not stop a mount') or diag($@);
+    $class->deactivate_storage('left', $scfg, {});
+    File::Path::remove_tree($dir);
+
+    make_path("$dir/images/100", "$dir/template/iso", "$dir/other", "$dir/dump");
+    write_file("$dir/images/100/vm-100-disk-0.raw", 'data');
+    ok(!eval { $class->activate_storage('left', $scfg, {}); 1 }, 'a folder with something in it does');
+    like($@, qr/is not empty/, '... with the message of leil-mount');
+    is_deeply([read_lines("$dir/images/100/vm-100-disk-0.raw")], ['data'], '... and nothing in it is touched');
+    ok(-d "$dir/other" && -d "$dir/dump", '... nor a folder that is not one of this storage');
+    File::Path::remove_tree($dir);
+    install_leil_mount('usr-bin');
+}
+
 # A mount whose process is gone
 
 my $dead = settings_of('dead');
